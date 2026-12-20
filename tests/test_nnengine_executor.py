@@ -1265,3 +1265,158 @@ def test_requests_sharing_one_binding_tensor_match_their_own_copies_with_kept_bi
         assert one.saves[req]["g"].abs().sum() > 0
         assert torch.equal(one.saves[req]["g"], own.saves[req]["g"])
     assert torch.equal(shared, before) and shared.grad is None and not shared.requires_grad
+
+
+# --- per-request ops: elementwise ops run directly on the batch, the rest under vmap at every group size ---
+
+from types import SimpleNamespace
+
+from nnsight.nnengine.executor import _call_requests, _Val
+from nnsight.nnengine.ir import IRNode, ValueKind
+from nnsight.nnengine.ops import TENSOR_METHODS, TENSOR_PROPERTIES, TORCH_FNS, resolve
+
+
+def _requests_call(fn: str, args: list, kwargs: dict, values: list[_Val]):
+    node = IRNode(id=0, op="call", attrs={"fn": fn, "args": args, "kwargs": kwargs}, out_kind=ValueKind.REQUESTS)
+    return _call_requests(SimpleNamespace(size=next(len(v.data) for v in values if v.kind is ValueKind.REQUESTS)), node, values)
+
+
+def _per_request(fn: str, args: list, kwargs: dict, values: list[_Val]) -> torch.Tensor:
+    # The reference: the op on each request's own values, stacked.
+    from nnsight.nnengine.executor import _fill
+
+    rows = []
+    for g in range(next(len(v.data) for v in values if v.kind is ValueKind.REQUESTS)):
+        given = [v.data[g] if v.kind is ValueKind.REQUESTS else v.data for v in values]
+        rows.append(resolve(fn)(*_fill(args, given), **{k: _fill(t, given) for k, t in kwargs.items()}))
+    return torch.stack(rows)
+
+
+def _req(*shape, dtype=torch.float64):
+    return _Val(torch.randn(*shape, dtype=torch.float64).to(dtype), ValueKind.REQUESTS)
+
+
+def _const(data):
+    return _Val(data, ValueKind.CONST)
+
+
+A, B = {"$in": 0}, {"$in": 1}
+DIRECT_CASES = {
+    "scalar per request plus a constant vector": ("torch.add", [A, B], {}, lambda: [_req(3), _const(torch.randn(4, dtype=torch.float64))]),
+    "column plus row": ("torch.add", [A, B], {}, lambda: [_req(3, 3, 1), _req(3, 4)]),
+    "scalar times a matrix": ("torch.mul", [A, B], {}, lambda: [_req(3), _req(3, 3, 4)]),
+    "constant of higher rank": ("torch.sub", [A, B], {}, lambda: [_req(3, 4), _const(torch.randn(2, 4, dtype=torch.float64))]),
+    "three-argument where on a per-request flag": ("torch.where", [A, 1.0, 0.0], {}, lambda: [_Val(torch.tensor([True, False, True]), ValueKind.REQUESTS)]),
+    "where with keyword other": ("torch.where", [A, B], {"other": {"$in": 2}}, lambda: [_Val(torch.randn(3, 4) > 0, ValueKind.REQUESTS), _req(3, 4), _req(3)]),
+    "clamp with a per-request scalar minimum": ("torch.clamp", [A], {"min": B}, lambda: [_req(3, 4), _req(3)]),
+    "method clamp with a per-request maximum": ("Tensor.clamp", [A], {"max": B}, lambda: [_req(3, 2, 4), _req(3)]),
+    "comparison": ("torch.gt", [A, B], {}, lambda: [_req(3, 4), _req(3, 1)]),
+    "unary exp": ("torch.exp", [A], {}, lambda: [_req(3, 4)]),
+    "functional gelu": ("torch.nn.functional.gelu", [A], {}, lambda: [_req(3, 2, 4)]),
+    "logical not": ("torch.logical_not", [A], {}, lambda: [_Val(torch.randn(3, 4) > 0, ValueKind.REQUESTS)]),
+    "full_like": ("torch.full_like", [A, 2.5], {}, lambda: [_req(3, 4)]),
+    "half cast": ("Tensor.half", [A], {}, lambda: [_req(3, 4)]),
+    "long cast": ("Tensor.long", [A], {}, lambda: [_req(3, 4)]),
+    "to a dtype": ("Tensor.to", [A, {"$dtype": "float32"}], {}, lambda: [_req(3, 4)]),
+    "to the dtype of a higher-rank constant": ("Tensor.to", [A, B], {}, lambda: [_req(3, 4), _const(torch.zeros(2, 5, dtype=torch.float32))]),
+}
+
+
+@pytest.mark.parametrize("case", DIRECT_CASES, ids=list(DIRECT_CASES))
+def test_elementwise_per_request_ops_run_without_vmap_and_match_each_request(case, monkeypatch):
+    fn, args, kwargs, make = DIRECT_CASES[case]
+    values = make()
+    expected = _per_request(fn, args, kwargs, values)
+
+    def no_vmap(*a, **k):
+        raise AssertionError("elementwise op went through vmap")
+
+    monkeypatch.setattr(torch, "vmap", no_vmap)
+    out = _requests_call(fn, args, kwargs, values)
+    torch.testing.assert_close(out, expected, rtol=1e-12, atol=1e-12)  # a vectorized kernel may round the last bit differently
+
+
+# Argument forms tried on every allowlisted op; an op keeps the forms PyTorch accepts.
+def _forms():
+    x, y = _req(3, 4, 3), _req(3, 4, 3)
+    mask, mask2 = _Val(x.data > 0, ValueKind.REQUESTS), _Val(y.data > 0, ValueKind.REQUESTS)
+    ints, idx = _Val((x.data.abs() * 4).long() + 1, ValueKind.REQUESTS), _Val(torch.tensor([[2, 0], [1, 3], [3, 3]]), ValueKind.REQUESTS)
+    w, wt, v = _req(3, 5, 3), _req(3, 3, 5), _req(3, 4)
+    C = {"$in": 2}
+    return [
+        ([A], [x]), ([A, -1], [x]), ([A, 1], [x]), ([A, 2], [x]), ([A, B], [x, y]), ([A, B], [mask, mask2]), ([A, B], [ints, ints]),
+        ([A], [mask]), ([A], [ints]), ([A, B, C], [mask, x, y]), ([A, 2.0], [x]), ([A, -1, [3, 1]], [x]), ([A, 0, 1], [x]),
+        ([A, [1, 0]], [x]), ([A, [12]], [x]), ([A, {"$dtype": "float32"}], [x]), ([A, B], [x, w]), ([A, B], [x, wt]),
+        ([A, B], [v, v]), ([[A, B]], [x, y]), ([[A, B], -1], [x, y]), (["ij,ij->i", A, B], [x, y]),
+        ([A, 0], [x]), ([A, B], [x, mask]), ([A, B], [x, idx]), ([A, [0, 1]], [x]),
+    ]
+
+
+def _outcome(fn, args, values):
+    try:
+        return _requests_call(fn, args, {}, values)
+    except Exception as error:  # the failure itself is the outcome compared across group sizes
+        return type(error)
+
+
+def _first_row(value):
+    return tuple(_first_row(item) for item in value) if isinstance(value, tuple) else value[:1] if isinstance(value, torch.Tensor) else value
+
+
+def _same(a, b) -> bool:
+    if isinstance(a, tuple):
+        return isinstance(b, tuple) and len(a) == len(b) and all(map(_same, a, b))
+    if isinstance(a, torch.Tensor):
+        return isinstance(b, torch.Tensor) and a.shape == b.shape and a.dtype == b.dtype and torch.allclose(a.double(), b.double(), equal_nan=True)
+    return a is b
+
+
+ALL_OPS = sorted(TORCH_FNS) + [f"Tensor.{name}" for name in sorted(TENSOR_METHODS | set(TENSOR_PROPERTIES))]
+
+
+@pytest.mark.parametrize("fn", ALL_OPS)
+def test_one_request_and_three_requests_agree_on_every_op(fn):
+    torch.manual_seed(0)
+    succeeded = 0
+    for args, values in _forms():
+        many = _outcome(fn, args, values)
+        one = _outcome(fn, args, [_Val(v.data[:1], v.kind) for v in values])
+        assert _same(one, _first_row(many)), (fn, args, one, many)
+        succeeded += not isinstance(many, type)
+    assert succeeded, f"no argument form ran {fn}"
+
+
+@pytest.mark.parametrize(
+    "fn, args, values",
+    [
+        ("Tensor.__getitem__", [A, B], lambda x: [x, _Val(x.data > 0, ValueKind.REQUESTS)]),
+        ("torch.where", [B], lambda x: [x, _Val(x.data > 0, ValueKind.REQUESTS)]),
+    ],
+    ids=["bool mask index", "one-argument where"],
+)
+def test_data_dependent_shapes_fail_for_a_group_of_one_too(fn, args, values):
+    for size in (1, 3):
+        with pytest.raises(RuntimeError):
+            _requests_call(fn, args, {}, values(_req(size, 4)))
+
+
+def test_a_constant_cast_to_a_per_request_tensor_gains_the_request_axis():
+    const = torch.randn(4, dtype=torch.float64)
+    outs = {}
+    for size in (1, 3):
+        out = _requests_call("Tensor.to", [A, B], {}, [_const(const), _req(size, 8, dtype=torch.float16)])
+        assert out.shape == (size, 4) and out.dtype == torch.float16
+        outs[size] = out
+    assert torch.equal(outs[1], outs[3][:1])
+
+
+@pytest.mark.parametrize("mode", ["standard_dx", "batched_vjp", "linearized_dx"])
+def test_a_backward_on_one_request_matches_the_same_request_in_a_batch(mode):
+    model, ir = tiny_model(), trace_program(attribution(mode)(layer=0, cut=False))
+    batch = prompts(5, 8, 3)
+    targets = {req: F.one_hot(torch.tensor(3 * i + 1), VOCAB).double() for i, req in enumerate(batch)}
+    together = run_program_on_model(model, ir, prompts=batch, bindings={req: {"target": t} for req, t in targets.items()})
+    for req, prompt in batch.items():
+        alone = run_program_on_model(model, ir, prompts={req: prompt}, bindings={req: {"target": targets[req]}})
+        for name in ("loss", "g", "g_next"):
+            assert torch.allclose(alone[req].saves[name][0], together[req].saves[name][0], atol=1e-10), (mode, name)

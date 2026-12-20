@@ -10,7 +10,8 @@ last row.
 
 Values are held batched: `TOKENS` as ``[T, ...]``, `REQUESTS` as
 ``[G, ...]``. An op on tokens runs once on the flat rows with per-request
-operands repeated to their rows; an op on per-request values alone runs
+operands repeated to their rows; an elementwise op on per-request values alone
+runs directly on the ``[G, ...]`` batch and any other one
 under ``torch.vmap``; segment reductions use the monoid statistics of
 ``chunk_lower`` (``index_add_``/``index_reduce_``, as ``vectorized`` does).
 
@@ -34,7 +35,7 @@ from .chunk_lower import ChunkedPhasePlan, MonoidSpec, finalize_stats, identity_
 from .continuation import ContinuationState
 from .dsl import ModelSchema
 from .ir import BindingSpec, IRNode, PhaseGraph, ProgramIR, ValueKind
-from .ops import BROADCAST, base_name, mixes_token_axis, resolve, safe_getitem
+from .ops import BROADCAST, POINTWISE_UNARY, base_name, mixes_token_axis, resolve, safe_getitem
 from .verify import site_of
 
 TOKENS, REQUESTS, CONST = ValueKind.TOKENS, ValueKind.REQUESTS, ValueKind.CONST
@@ -374,8 +375,20 @@ def _flat_tensors(value: Any) -> list:
 
 
 def _call_requests(env: _Env, node: IRNode, values: list[_Val]) -> Any:
-    fn = resolve(node.attrs["fn"])
+    fn, name = resolve(node.attrs["fn"]), base_name(node.attrs["fn"])
     args_t, kwargs_t = node.attrs["args"], node.attrs["kwargs"]
+    # Elementwise ops run on the whole [G, ...] batch: a lower-rank operand is aligned after the
+    # request axis, as vmap would broadcast it. Only 3-arg `where` selects elementwise; the rest go to vmap.
+    if name in BROADCAST and (name != "where" or len(args_t) + len(kwargs_t) == 3):
+        rank = max(_row_rank(v) for v in values)
+        given = [_align(v.data, rank) if v.kind is REQUESTS else v.data for v in values]
+        return fn(*_fill(args_t, given), **{key: _fill(value, given) for key, value in kwargs_t.items()})
+    # One tensor input, no dim: no alignment (a constant argument of `to` is no operand). A constant
+    # receiver (`const.to(requests)`) has no request axis, so it goes to vmap to gain one.
+    if name in POINTWISE_UNARY and values[0].kind is REQUESTS:
+        given = [v.data for v in values]
+        return fn(*_fill(args_t, given), **{key: _fill(value, given) for key, value in kwargs_t.items()})
+
     batched = [value.data for value in values if value.kind is REQUESTS]
 
     def run(*tensors: torch.Tensor) -> Any:
@@ -383,8 +396,7 @@ def _call_requests(env: _Env, node: IRNode, values: list[_Val]) -> Any:
         given = [next(it) if value.kind is REQUESTS else value.data for value in values]
         return fn(*_fill(args_t, given), **{key: _fill(value, given) for key, value in kwargs_t.items()})
 
-    if env.size == 1:  # no vmap for a group of one, as `vectorized._each`
-        return _map_out(run(*(tensor[0] for tensor in batched)), lambda t: t.unsqueeze(0))
+    # Every group size, including one, so a data-dependent op (a bool mask, 1-arg `where`) fails the same way at G=1.
     return torch.vmap(run)(*batched)
 
 

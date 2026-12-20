@@ -151,6 +151,16 @@ BROADCAST = frozenset(
     }
 )
 
+# One-input ops that act on each element (or copy or cast the whole tensor) and never read a dim, so on
+# per-request ``[G, ...]`` values they run directly on the batch with the same result as per request.
+POINTWISE_UNARY = frozenset(
+    {
+        "neg", "abs", "exp", "log", "sqrt", "rsqrt", "square", "tanh", "sigmoid", "relu", "gelu", "silu", "sign",
+        "cos", "sin", "reciprocal", "logical_not", "bitwise_not", "zeros_like", "ones_like", "full_like", "float",
+        "half", "bfloat16", "double", "int", "long", "bool", "to", "clone", "detach", "contiguous",
+    }
+)
+
 # Ops whose result is a (values, indices) pair.
 TUPLE_OUT = frozenset({"topk", "sort"})
 # Ops that return a pair only when given a dim (and no second tensor).
