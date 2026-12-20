@@ -124,19 +124,21 @@ class _Env:
         self.module_caller = module_caller
         self.adapter = adapter
         self.size = len(layout.req_ids)
-        lengths = torch.tensor([end - start for start, end in layout.spans], device=device)
-        self.owner = torch.repeat_interleave(torch.arange(self.size, device=device), lengths)
-        starts = torch.tensor([start for start, _ in layout.spans], device=device)
-        offset = torch.arange(len(self.owner), device=device) - starts[self.owner]
-        self.positions = torch.tensor(layout.chunk_starts, device=device)[self.owner] + offset
-        self.local = offset  # position within this step's rows
-        self.starts = starts
-        self.ends = torch.tensor([end for _, end in layout.spans], device=device)
-        self.prompt_lengths = torch.tensor(layout.prompt_lengths, device=device)
         self.phase: str = "decode" if layout.is_decode else "prefill"
-        done = [c + (e - s) >= p for c, (s, e), p in zip(layout.chunk_starts, layout.spans, layout.prompt_lengths)]
-        self.final = torch.tensor([layout.is_decode or d for d in done], device=device)
+        # Host copy of `final`: whether each request's rows end its prompt (always in decode); read without a device sync.
+        self.final_rows = [layout.is_decode or c + (e - s) >= p for c, (s, e), p in zip(layout.chunk_starts, layout.spans, layout.prompt_lengths)]
+        # One row per request, request g at row g (every decode step): the index tensors come from a per-device cache.
+        self._one_row_each = all(s == g and e == g + 1 for g, (s, e) in enumerate(layout.spans))
+        # Index tensors, built on first read: a phase that reads none of them puts nothing on the device.
+        self._owner: torch.Tensor | None = None
+        self._starts: torch.Tensor | None = None
+        self._ends: torch.Tensor | None = None
+        self._positions: torch.Tensor | None = None
+        self._local: torch.Tensor | None = None
+        self._prompt_lengths: torch.Tensor | None = None
+        self._final: torch.Tensor | None = None
         self.active: torch.Tensor | None = None  # decode: the requests whose step the phase covers; None is all
+        self.active_rows: list[bool] | None = None  # host copy of `active`
         self.masks: dict[tuple[str, str], torch.Tensor | None] = {}  # (op, name) -> the `where` mask of a save/export
         self.stops: list[torch.Tensor] = []
         self.values: dict[int, _Val] = {}
@@ -154,6 +156,97 @@ class _Env:
         self.kept: dict[str, _Val] = {}
         self.roots: list[torch.Tensor] = []
         self.coalesce = False  # call_module yields a _ModuleCall instead of calling (OpenStep.visit sets it)
+
+    @property
+    def owner(self) -> torch.Tensor:
+        """``[T]``: the request each row belongs to."""
+        if self._owner is None:
+            if self._one_row_each:
+                self._owner = _row_index(self.device, self.size)[0]
+            else:
+                lengths = torch.tensor([end - start for start, end in self.layout.spans], device=self.device)
+                self._owner = torch.repeat_interleave(torch.arange(self.size, device=self.device), lengths)
+        return self._owner
+
+    @property
+    def starts(self) -> torch.Tensor:
+        """``[G]``: each request's first row."""
+        if self._starts is None:
+            if self._one_row_each:
+                self._starts = _row_index(self.device, self.size)[0]
+            else:
+                self._starts = torch.tensor([start for start, _ in self.layout.spans], device=self.device)
+        return self._starts
+
+    @property
+    def ends(self) -> torch.Tensor:
+        """``[G]``: one past each request's last row."""
+        if self._ends is None:
+            if self._one_row_each:
+                self._ends = _row_index(self.device, self.size)[1]
+            else:
+                self._ends = torch.tensor([end for _, end in self.layout.spans], device=self.device)
+        return self._ends
+
+    @property
+    def local(self) -> torch.Tensor:
+        """``[T]``: each row's position within its request's rows of this step."""
+        if self._local is None:
+            if self._one_row_each:
+                self._local = _row_index(self.device, self.size)[2]
+            else:
+                self._local = torch.arange(len(self.owner), device=self.device) - self.starts[self.owner]
+        return self._local
+
+    @property
+    def positions(self) -> torch.Tensor:
+        """``[T]``: each row's absolute position in its request."""
+        if self._positions is None:
+            starts = torch.tensor(self.layout.chunk_starts, device=self.device)
+            self._positions = starts if self._one_row_each else starts[self.owner] + self.local
+        return self._positions
+
+    @property
+    def prompt_lengths(self) -> torch.Tensor:
+        """``[G]``: each request's prompt length."""
+        if self._prompt_lengths is None:
+            self._prompt_lengths = torch.tensor(self.layout.prompt_lengths, device=self.device)
+        return self._prompt_lengths
+
+    @property
+    def final(self) -> torch.Tensor:
+        """``[G]`` bool, `final_rows` on the device: state writes and stop_if commit only where it is set."""
+        if self._final is None:
+            if all(self.final_rows):
+                self._final = _row_index(self.device, self.size)[3]
+            else:
+                self._final = torch.tensor(self.final_rows, device=self.device)
+        return self._final
+
+
+# device -> (arange(n + 1), zeros(n), ones(n, bool)), n a power of two at least the largest decode batch seen.
+_ROW_INDEX: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _row_index(device: torch.device, size: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``arange(size)``, ``arange(1, size + 1)``, ``zeros(size)``, ``ones(size, bool)`` on ``device``, as views of cached tensors.
+
+    The views are shared across steps and must not be written in place; every
+    reader indexes with them or builds a new tensor from them.
+    """
+    held = _ROW_INDEX.get(device)
+    if held is None or held[1].shape[0] < size:
+        n = max(64, 1 << max(size - 1, 0).bit_length())
+        # Ordinary tensors even when built under inference mode (vLLM), so a later autograd step may index with them.
+        with torch.inference_mode(False):
+            held = (
+                torch.arange(n + 1, device=device),
+                torch.zeros(n, dtype=torch.long, device=device),
+                torch.ones(n, dtype=torch.bool, device=device),
+            )
+        _ROW_INDEX[device] = held
+    index, zeros, ones = held
+    return index[:size], index[1 : size + 1], zeros[:size], ones[:size]
 
 
 def _fill(template: Any, given: list) -> Any:
@@ -973,7 +1066,10 @@ def _window(env: _Env, graph: PhaseGraph) -> PhaseGraph:
         return PhaseGraph(nodes=())
     if not all(active):
         env.active = torch.tensor(active, device=env.device)
-        env.final = env.final & env.active  # state writes and stop_if commit only for active requests
+        env.active_rows = active
+        # State writes and stop_if commit only for active requests.
+        env.final_rows = [f and a for f, a in zip(env.final_rows, active)]
+        env._final = None
     return graph
 
 
@@ -1209,7 +1305,7 @@ class StepExecutor:
         )
         if layout.is_decode:
             graph = _window(env, graph)
-        whole = bool(env.final.all()) and not any(c > 0 for c in layout.chunk_starts)
+        whole = all(env.final_rows) and not any(c > 0 for c in layout.chunk_starts)
         if not layout.is_decode and env.plan is None and graph.nodes and not whole:
             raise ValueError(f"{self.ir.name}'s prefill needs each request's whole prompt in one step")
         for req, start in zip(layout.req_ids, layout.chunk_starts):
@@ -1243,7 +1339,7 @@ class StepExecutor:
         exports = self._collect(env, "export", env.exports, self.exports)
         # A prefill chunk that does not end the prompt, or a request outside the decode window, does not stop.
         stopped = frozenset(
-            req for g, req in enumerate(layout.req_ids) if bool(env.final[g]) and any(bool(cond[g]) for cond in env.stops)
+            req for g, req in enumerate(layout.req_ids) if env.final_rows[g] and any(bool(cond[g]) for cond in env.stops)
         )
         self.stopped |= stopped
         return StepResult(
@@ -1352,7 +1448,7 @@ class StepExecutor:
         step_out: dict[str, dict[str, Any]] = {}
         for g, req in enumerate(env.layout.req_ids):
             done.setdefault(req, {})
-            if env.active is not None and not bool(env.active[g]):
+            if env.active_rows is not None and not env.active_rows[g]:
                 step_out[req] = {}
                 continue
             mine = {name: _piece(value, env.masks[(op, name)], g, env.layout.spans[g]) for name, value in values.items()}
@@ -1365,7 +1461,7 @@ class StepExecutor:
             pending = self._pending[op].setdefault(req, {})
             for name, (piece, keep) in mine.items():
                 pending.setdefault(name, []).append((values[name].kind, piece, keep))
-            if bool(env.final[g]):
+            if env.final_rows[g]:
                 for name, pieces in self._pending[op].pop(req).items():
                     if pieces[-1][0] is TOKENS and any(keep for _, _, keep in pieces):
                         done[req].setdefault(name, []).append(torch.cat([p for _, p, _ in pieces]))

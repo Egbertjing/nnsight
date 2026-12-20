@@ -1150,3 +1150,118 @@ def test_a_call_module_wave_prepares_a_shared_sharded_input_once():
         for nid, src in ((10, shard), (11, shard), (12, other)):
             torch.testing.assert_close(env.values[nid].data, proj(torch.cat([src, src], dim=-1)), rtol=0, atol=1e-12)
     assert env.values[0].data is shard and env.values[1].data is other  # restored after the wave
+
+
+def _eager_index(layout: BatchLayout) -> dict[str, torch.Tensor]:
+    # The index tensors as _Env built them eagerly before they became lazy.
+    size = len(layout.req_ids)
+    lengths = torch.tensor([e - s for s, e in layout.spans])
+    owner = torch.repeat_interleave(torch.arange(size), lengths)
+    starts = torch.tensor([s for s, _ in layout.spans])
+    local = torch.arange(len(owner)) - starts[owner]
+    done = [c + (e - s) >= p for c, (s, e), p in zip(layout.chunk_starts, layout.spans, layout.prompt_lengths)]
+    return {
+        "owner": owner, "starts": starts, "local": local, "ends": torch.tensor([e for _, e in layout.spans]),
+        "positions": torch.tensor(layout.chunk_starts)[owner] + local, "prompt_lengths": torch.tensor(layout.prompt_lengths),
+        "final": torch.tensor([layout.is_decode or d for d in done]),
+    }
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        BatchLayout(req_ids=tuple("abcd"), spans=((0, 1), (1, 2), (2, 3), (3, 4)), prompt_lengths=(5, 3, 9, 2), chunk_starts=(7, 4, 12, 2), is_decode=True),
+        BatchLayout(req_ids=("x",), spans=((0, 1),), prompt_lengths=(1,), chunk_starts=(0,)),  # a one-token prompt
+        BatchLayout(req_ids=("a", "b"), spans=((1, 2), (0, 1)), prompt_lengths=(4, 4), chunk_starts=(5, 6), is_decode=True),  # rows swapped
+        BatchLayout(req_ids=tuple("abc"), spans=((0, 3), (3, 4), (4, 6)), prompt_lengths=(3, 8, 2), chunk_starts=(0, 6, 0)),  # mixed lengths
+        BatchLayout(req_ids=("p", "q"), spans=((0, 4), (4, 6)), prompt_lengths=(10, 6), chunk_starts=(4, 2)),  # middle chunk, last chunk
+    ],
+)
+def test_lazy_index_tensors_equal_the_eager_ones(layout):
+    from nnsight.nnengine.executor import _Env
+
+    env = _Env(layout=layout, device=torch.device("cpu"), model=nn.Module(), plan=None)
+    for name, want in _eager_index(layout).items():
+        got = getattr(env, name)
+        assert got.dtype == want.dtype and torch.equal(got, want), name
+        assert getattr(env, name) is got  # built once
+    assert env.final_rows == _eager_index(layout)["final"].tolist()
+
+
+@program
+class CaptureDecode:
+    @decode
+    def body(self, model):
+        save("h", model.decoder_blocks[1].output)
+
+
+@pytest.mark.parametrize("steer", [False, True])
+def test_decode_steps_build_no_index_tensor(monkeypatch, steer):
+    from nnsight.nnengine import executor as ex
+
+    model, batch = tiny_model(), prompts(4, 6, 3)
+    ir = trace_program(Steer(layer=1) if steer else CaptureDecode())
+    bindings = {req: {"vec": torch.randn(WIDTH, dtype=torch.float64), "alpha": 0.5} if steer else {} for req in batch}
+    envs = []
+    real_open = ex.StepExecutor._open
+    monkeypatch.setattr(ex.StepExecutor, "_open", lambda self, **kw: envs.append(out := real_open(self, **kw)) or out)
+    run_program_on_model(model, ir, prompts=batch, bindings=bindings, max_new_tokens=3)
+    decodes = [env for env, _ in envs if env.layout.is_decode]
+    assert len(decodes) == 3
+    cached = ex._ROW_INDEX[torch.device("cpu")][0]
+    for env in decodes:
+        for name in ("starts", "positions", "local", "prompt_lengths", "final"):
+            assert getattr(env, f"_{name}") is None, name
+        # Steering repeats each request's vector to its row (`owner`); every request's logits row is read through `ends`.
+        assert env._owner._base is cached if steer else env._owner is None
+        assert env._ends._base is cached
+
+
+def test_requests_sharing_one_binding_tensor_match_their_own_copies_with_kept_bindings():
+    from nnsight.nnengine import backward, backward_root, keep_for_backward
+    from nnsight.nnengine.executor import _install
+
+    @program
+    class SteerGrad:
+        vec: Tensor[("d",), "float64"]
+        target: Tensor[("vocab",), "float64"]
+
+        @prefill
+        def forward(self, model):
+            keep_for_backward("vec", self.vec)
+            h = model.decoder_blocks[0].output
+            model.decoder_blocks[0].output = h + self.vec
+            backward_root("loss", (model.logits.log_softmax(-1) * self.target).sum(-1))
+
+        @backward(mode="standard_dx")
+        def grads_of(self, grads):
+            save("g", grads["vec"])
+
+    model, ir = tiny_model(), trace_program(SteerGrad())
+    batch = prompts(5, 3, 4)
+    shared, target = torch.randn(WIDTH, dtype=torch.float64), F.one_hot(torch.tensor(5), VOCAB).double()
+    lengths = [len(p) for p in batch.values()]
+    ends = torch.tensor(lengths).cumsum(0).tolist()
+    layout = BatchLayout(req_ids=tuple(batch), spans=tuple(zip([0, *ends[:-1]], ends)), prompt_lengths=tuple(lengths), chunk_starts=(0,) * 3)
+
+    def run(vecs):
+        ex = StepExecutor(model, ir)
+        bindings = {req: {"vec": v, "target": target} for req, v in zip(batch, vecs)}
+        open_step = ex.begin(layout=layout, bindings=bindings, device=torch.device("cpu"), allow_backward=True, grad_bindings=True)
+        handles = _install(model, ir.prefill, open_step.driver)
+        try:
+            out = model(torch.cat(list(batch.values())), layout, {})
+        finally:
+            for handle in handles:
+                handle.remove()
+        logits = open_step.visit(("", "logits"), out.index_select(0, open_step.env.ends - 1))
+        result = ex.end(open_step, logits=logits, samples=open_step.visit(("", "samples"), logits.argmax(-1)))
+        return result
+
+    before = shared.clone()
+    one, own = run([shared] * 3), run([shared.clone() for _ in range(3)])
+    assert torch.equal(one.logits, own.logits)
+    for req in batch:
+        assert one.saves[req]["g"].abs().sum() > 0
+        assert torch.equal(one.saves[req]["g"], own.saves[req]["g"])
+    assert torch.equal(shared, before) and shared.grad is None and not shared.requires_grad
