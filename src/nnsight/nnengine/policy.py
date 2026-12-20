@@ -98,7 +98,7 @@ def factorizability(graph: PhaseGraph | None, *, prefill: bool, span_modules: fr
     """
     if graph is None:
         return Factorizability.STATELESS
-    if _holistic(graph.nodes) or (prefill and _whole_prompt(graph.nodes, span_modules)):
+    if graph.holistic or _holistic(graph.nodes) or (prefill and _whole_prompt(graph.nodes, span_modules)):
         return Factorizability.HOLISTIC
     streaming = {"segment_reduce", "select_flag", "read_state", "write_state"}
     if any(n.op in streaming or (n.op == "index_tokens" and n.attrs["token"] != ":") for n in graph.nodes):

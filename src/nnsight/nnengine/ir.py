@@ -73,6 +73,7 @@ class PhaseGraph(msgspec.Struct, frozen=True):
     backward_mode: str | None = None  # "standard_dx" | "batched_vjp" | "linearized_dx"
     step_window: tuple[int, int | None] | None = None
     step_indices: tuple[int, ...] | None = None
+    holistic: bool = False
 
     def runs_on(self, step: int) -> bool:
         """Whether the phase runs on decode step ``step``."""

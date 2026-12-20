@@ -756,3 +756,397 @@ def test_a_prefill_resumed_without_its_state_is_refused_and_reset_forgets_a_requ
     assert executor.export_state("r").computed_tokens == 13 and len(out.saves["gain"]) == 1
     executor.reset_state("r")
     assert "r" not in executor.continuations and executor.output("r").saves == {}
+
+
+def test_alap_fuses_all_layer_logit_lens_into_one_norm_and_one_lm_head_call():
+    from nnsight.nnengine.executor import _CallModuleWave, _compile_schedule
+
+    @program
+    class AllLayerLogitLens:
+        @prefill
+        def body(self, model):
+            for li in range(3):
+                h = model.decoder_blocks[li].output[-1]
+                save(f"layer_{li}", model.output_projection(model.final_norm(h)))
+
+    model, ir, batch = tiny_model(), trace_program(AllLayerLogitLens()), prompts(5, 8, 3)
+    sched = _compile_schedule(ir.prefill)
+    waves = [item for item in sched.items if isinstance(item, _CallModuleWave)]
+    assert len(waves) == 2
+    assert len(waves[0].nodes) == len(model.decoder_blocks)
+    assert len(waves[1].nodes) == len(model.decoder_blocks)
+
+    calls: list[tuple[str, tuple[int, ...]]] = []
+
+    def tracking_caller(mod, tensor):
+        tag = "norm" if mod is model.final_norm else "head" if mod is model.output_projection else "other"
+        calls.append((tag, tuple(tensor.shape)))
+        return mod(tensor)
+
+    executor = StepExecutor(model, ir, module_caller=tracking_caller)
+    req_ids = tuple(batch)
+    pieces = [batch[r] for r in req_ids]
+    ends = torch.tensor([len(p) for p in pieces]).cumsum(0).tolist()
+    starts = [0, *ends[:-1]]
+    layout = BatchLayout(
+        req_ids=req_ids,
+        spans=tuple(zip(starts, ends)),
+        prompt_lengths=tuple(len(p) for p in pieces),
+        chunk_starts=(0,) * len(req_ids),
+    )
+    res = executor.step(
+        input_ids=torch.cat(pieces),
+        layout=layout,
+        bindings={r: {} for r in req_ids},
+        kv={},
+    )
+    n_layers = len(model.decoder_blocks)
+    # 1 fused final_norm call + 1 fused output_projection call across all layers and all 3 requests.
+    assert calls == [
+        ("norm", (n_layers * len(req_ids), WIDTH)),
+        ("head", (n_layers * len(req_ids), WIDTH)),
+    ]
+    # Bit-exact check against independent per-request forward.
+    for req in req_ids:
+        with torch.no_grad():
+            captured = []
+            hooks = [
+                blk.register_forward_hook(lambda _m, _a, out, c=captured: c.append(out[-1]))
+                for blk in model.decoder_blocks
+            ]
+            model(batch[req], single_layout(len(batch[req])), {})
+            for h in hooks:
+                h.remove()
+            for li, h_last in enumerate(captured):
+                want = model.output_projection(model.final_norm(h_last))
+                torch.testing.assert_close(res.saves[req][f"layer_{li}"], want, rtol=0, atol=1e-10)
+
+
+def test_alap_3d_coalesces_across_requests_layers_and_distinct_programs():
+    from nnsight.nnengine.executor import run_module_calls
+
+    @program
+    class AllLayerLogitLens:
+        @prefill
+        def body(self, model):
+            for li in range(3):
+                h = model.decoder_blocks[li].output[-1]
+                save(f"layer_{li}", model.output_projection(model.final_norm(h)))
+
+    @program
+    class ScaledLogitLens:
+        @prefill
+        def body(self, model):
+            for li in range(3):
+                h = model.decoder_blocks[li].output[-1] * 0.5
+                save(f"scaled_{li}", model.output_projection(model.final_norm(h)))
+
+    model = tiny_model()
+    ir_a = trace_program(AllLayerLogitLens())
+    ir_b = trace_program(ScaledLogitLens())
+    batch = prompts(6, 4)
+
+    calls: list[tuple[str, tuple[int, ...]]] = []
+
+    def tracking_caller(mod, tensor):
+        tag = "norm" if mod is model.final_norm else "head" if mod is model.output_projection else "other"
+        calls.append((tag, tuple(tensor.shape)))
+        return mod(tensor)
+
+    ex_a = StepExecutor(model, ir_a, module_caller=tracking_caller)
+    ex_b = StepExecutor(model, ir_b, module_caller=tracking_caller)
+    layout_a = BatchLayout(req_ids=("req0",), spans=((0, 6),), prompt_lengths=(6,), chunk_starts=(0,))
+    layout_b = BatchLayout(req_ids=("req1",), spans=((0, 4),), prompt_lengths=(4,), chunk_starts=(0,))
+    step_a = ex_a.begin(layout=layout_a, bindings={"req0": {}}, device=torch.device("cpu"))
+    step_b = ex_b.begin(layout=layout_b, bindings={"req1": {}}, device=torch.device("cpu"))
+
+    def drive_site(key, val_a, val_b):
+        while True:
+            step_a.visit(key, val_a, coalesce=True)
+            step_b.visit(key, val_b, coalesce=True)
+            waiting = [s for s in (step_a, step_b) if s.waiting]
+            if not waiting:
+                break
+            errs = run_module_calls(waiting)
+            assert not errs
+
+    with torch.no_grad():
+        h_a, h_b = [], []
+        for req, store in (("req0", h_a), ("req1", h_b)):
+            hooks = [blk.register_forward_hook(lambda _m, _a, out, s=store: s.append(out)) for blk in model.decoder_blocks]
+            model(batch[req], single_layout(len(batch[req])), {})
+            for h in hooks:
+                h.remove()
+        for li in range(len(model.decoder_blocks)):
+            drive_site((f"decoder_blocks.{li}", "output"), h_a[li], h_b[li])
+
+    # 3D coalescing: 2 distinct programs x 3 layers x 1 req = 1 norm call [6, WIDTH] + 1 head call [6, WIDTH].
+    assert calls == [("norm", (6, WIDTH)), ("head", (6, WIDTH))]
+    # Liveness check: all dead intermediates freed by end of step.
+    assert step_a.env.values == {}
+    assert step_b.env.values == {}
+
+
+def test_causal_call_module_feeding_write_site_is_never_sunk():
+    @program
+    class CausalEditThenReadout:
+        proj: ModuleHandle["tokenwise"]
+
+        @prefill
+        def body(self, model):
+            h0 = model.decoder_blocks[0].output
+            model.decoder_blocks[0].output = h0 + self.proj(h0) * 0.1
+            save("r1", self.proj(model.decoder_blocks[1].output[-1:]))
+            save("r2", self.proj(model.decoder_blocks[2].output[-1:]))
+
+    model = tiny_model()
+    torch.manual_seed(99)
+    proj = nn.Linear(WIDTH, WIDTH, bias=False, dtype=torch.float64)
+    ir = trace_program(CausalEditThenReadout())
+    batch = prompts(5, 7)
+    proj_calls: list[tuple[int, ...]] = []
+
+    def tracking_caller(mod, tensor):
+        if mod is proj:
+            proj_calls.append(tuple(tensor.shape))
+        return mod(tensor)
+
+    executor = StepExecutor(model, ir, module_caller=tracking_caller)
+    req_ids = tuple(batch)
+    pieces = [batch[r] for r in req_ids]
+    ends = torch.tensor([len(p) for p in pieces]).cumsum(0).tolist()
+    starts = [0, *ends[:-1]]
+    layout = BatchLayout(
+        req_ids=req_ids,
+        spans=tuple(zip(starts, ends)),
+        prompt_lengths=tuple(len(p) for p in pieces),
+        chunk_starts=(0,) * len(req_ids),
+    )
+    res = executor.step(
+        input_ids=torch.cat(pieces),
+        layout=layout,
+        bindings={r: {"proj": proj} for r in req_ids},
+        kv={},
+    )
+    # Call 1: causal write at layer 0 on all 12 tokens (anchored!).
+    # Call 2: fused readout wave across layers 1 & 2 (2 layers * 2 reqs = 4 rows)!
+    assert proj_calls == [(12, WIDTH), (4, 1, WIDTH)]
+    # Verify causal edit actually propagated to layers 1 and 2.
+    for req in req_ids:
+        with torch.no_grad():
+            captured = []
+            h0_hook = model.decoder_blocks[0].register_forward_hook(
+                lambda _m, _a, out: out + proj(out) * 0.1
+            )
+            h1_hook = model.decoder_blocks[1].register_forward_hook(
+                lambda _m, _a, out: captured.append(proj(out[-1:]))
+            )
+            h2_hook = model.decoder_blocks[2].register_forward_hook(
+                lambda _m, _a, out: captured.append(proj(out[-1:]))
+            )
+            model(batch[req], single_layout(len(batch[req])), {})
+            for h in (h0_hook, h1_hook, h2_hook):
+                h.remove()
+            torch.testing.assert_close(res.saves[req]["r1"], captured[0], rtol=0, atol=1e-10)
+            torch.testing.assert_close(res.saves[req]["r2"], captured[1], rtol=0, atol=1e-10)
+
+
+def test_alap_fuses_shared_weight_linear_across_layers():
+    from nnsight.nnengine.executor import _CallModuleWave, _LinearWave, _compile_schedule
+
+    @program
+    class SharedLinearJacobianLens:
+        J: Tensor[(WIDTH, WIDTH), "float64"]
+
+        @prefill
+        def body(self, model):
+            for li in range(3):
+                h = model.decoder_blocks[li].output[-1]
+                mapped = F.linear(h, self.J)
+                save(f"l{li}", model.output_projection(model.final_norm(mapped)))
+
+    model, ir, batch = tiny_model(), trace_program(SharedLinearJacobianLens()), prompts(5, 7)
+    sched = _compile_schedule(ir.prefill)
+    lin_waves = [item for item in sched.items if isinstance(item, _LinearWave)]
+    mod_waves = [item for item in sched.items if isinstance(item, _CallModuleWave)]
+    assert len(lin_waves) == 1 and len(lin_waves[0].nodes) == 3
+    assert len(mod_waves) == 2
+
+    torch.manual_seed(7)
+    J = torch.randn(WIDTH, WIDTH, dtype=torch.float64)
+    req_ids = tuple(batch)
+    pieces = [batch[r] for r in req_ids]
+    ends = torch.tensor([len(p) for p in pieces]).cumsum(0).tolist()
+    starts = [0, *ends[:-1]]
+    layout = BatchLayout(
+        req_ids=req_ids,
+        spans=tuple(zip(starts, ends)),
+        prompt_lengths=tuple(len(p) for p in pieces),
+        chunk_starts=(0,) * len(req_ids),
+    )
+    res = StepExecutor(model, ir).step(
+        input_ids=torch.cat(pieces),
+        layout=layout,
+        bindings={r: {"J": J} for r in req_ids},
+        kv={},
+    )
+    for req in req_ids:
+        with torch.no_grad():
+            captured = []
+            hooks = [
+                blk.register_forward_hook(lambda _m, _a, out, c=captured: c.append(out[-1]))
+                for blk in model.decoder_blocks
+            ]
+            model(batch[req], single_layout(len(batch[req])), {})
+            for h in hooks:
+                h.remove()
+            for li, h_last in enumerate(captured):
+                want = model.output_projection(model.final_norm(F.linear(h_last, J)))
+                torch.testing.assert_close(res.saves[req][f"l{li}"], want, rtol=0, atol=1e-10)
+
+
+def test_holistic_prefill_allows_mean_norm_write_and_forces_holistic_contract():
+    from nnsight.nnengine import Factorizability, KVEffect, derive_contract
+    from nnsight.nnengine.verify import verify_program
+
+    @program
+    class MeanNormSteer:
+        direction: Tensor[(WIDTH,), "float64"]
+
+        @prefill(holistic=True)
+        def body(self, model):
+            h = model.decoder_blocks[1].output
+            scale = 2.0 * h.norm(dim=-1).mean()
+            model.decoder_blocks[1].output = h + scale * self.direction
+            save("logits", model.logits)
+
+    model = tiny_model()
+    ir = trace_program(MeanNormSteer())
+    verify_program(ir)
+    contract = derive_contract(ir)
+    assert contract.prefill_factorizability is Factorizability.HOLISTIC
+    assert contract.prefill_kv_effect is KVEffect.OPAQUE_WRITE
+
+    batch = prompts(6, 4)
+    direction = torch.ones(WIDTH, dtype=torch.float64) * 0.25
+    req_ids = tuple(batch)
+    pieces = [batch[r] for r in req_ids]
+    ends = torch.tensor([len(p) for p in pieces]).cumsum(0).tolist()
+    starts = [0, *ends[:-1]]
+    layout = BatchLayout(
+        req_ids=req_ids,
+        spans=tuple(zip(starts, ends)),
+        prompt_lengths=tuple(len(p) for p in pieces),
+        chunk_starts=(0,) * len(req_ids),
+    )
+    res = StepExecutor(model, ir).step(
+        input_ids=torch.cat(pieces),
+        layout=layout,
+        bindings={r: {"direction": direction} for r in req_ids},
+        kv={},
+    )
+    for req in req_ids:
+        with torch.no_grad():
+            hook = model.decoder_blocks[1].register_forward_hook(
+                lambda _m, _a, out: out + (2.0 * out.norm(dim=-1).mean()) * direction
+            )
+            want_logits = model(batch[req], single_layout(len(batch[req])), {})
+            hook.remove()
+            torch.testing.assert_close(res.saves[req]["logits"], want_logits[-1], rtol=0, atol=1e-10)
+
+
+def _strided(t: torch.Tensor) -> torch.Tensor:
+    """The same values as a non-contiguous view (every other element of a doubled last axis)."""
+    return torch.stack([t, torch.zeros_like(t)], dim=-1).flatten(-2)[..., ::2]
+
+
+@pytest.mark.parametrize("x_kind", ["tokens", "requests"])
+@pytest.mark.parametrize("w_kind", ["const", "requests"])
+@pytest.mark.parametrize("bias", ["vector", "scalar", "strided_vector", "strided_scalar"])
+def test_a_fused_linear_wave_gives_each_request_its_own_bias(x_kind, w_kind, bias):
+    from nnsight.nnengine.executor import _Env, _eval_linear_wave, _LinearWave, _Val
+    from nnsight.nnengine.ir import IRNode, ValueKind
+
+    if x_kind == "tokens" and "scalar" in bias:
+        pytest.skip("one number per request does not broadcast over [T, out] rows")
+    size, d_in, d_out = 5, 6, 5  # d_out == size, so a [G] bias read as an [out] bias still broadcasts
+    lengths = (3, 1, 4, 2, 2)
+    ends = torch.tensor(lengths).cumsum(0).tolist()
+    layout = BatchLayout(req_ids=tuple("abcde"), spans=tuple(zip([0, *ends[:-1]], ends)), prompt_lengths=lengths, chunk_starts=(0,) * size)
+    env = _Env(layout=layout, device=torch.device("cpu"), model=nn.Module(), plan=None)
+    gen = torch.Generator().manual_seed(3)
+    rand = lambda *shape: torch.randn(*shape, generator=gen, dtype=torch.float64)
+    rows = sum(lengths) if x_kind == "tokens" else size
+    xs = [rand(rows, d_in) for _ in range(3)]
+    w = rand(d_out, d_in) if w_kind == "const" else rand(size, d_out, d_in)
+    b = rand(size, d_out) if "vector" in bias else rand(size)
+    if bias.startswith("strided"):
+        b = _strided(b)
+        assert not b.is_contiguous()
+    x_vk = ValueKind.TOKENS if x_kind == "tokens" else ValueKind.REQUESTS
+    env.values = {i: _Val(x, x_vk) for i, x in enumerate(xs)}
+    env.values[3] = _Val(w, ValueKind.CONST if w_kind == "const" else ValueKind.REQUESTS)
+    env.values[4] = _Val(b, ValueKind.REQUESTS)
+    args = [{"$in": 0}, {"$in": 1}, {"$in": 2}]
+    nodes = tuple(
+        IRNode(id=10 + i, op="call_torch", inputs=(i, 3, 4), out_kind=x_vk, attrs={"fn": "torch.nn.functional.linear", "args": args, "kwargs": {}})
+        for i in range(3)
+    )
+    _eval_linear_wave(env, _LinearWave(nodes=nodes))
+    owner = env.owner.tolist() if x_kind == "tokens" else list(range(size))
+    for i, x in enumerate(xs):
+        want = torch.stack([F.linear(x[r], w if w_kind == "const" else w[g], b[g]) for r, g in enumerate(owner)])
+        torch.testing.assert_close(env.values[10 + i].data, want, rtol=0, atol=1e-12)
+
+
+def test_linear_wave_key_skips_a_dict_argument_that_is_not_an_input_reference():
+    from nnsight.nnengine.executor import _linear_wave_key
+    from nnsight.nnengine.ir import IRNode, ValueKind
+
+    def node(args, kwargs):
+        return IRNode(id=3, op="call_torch", inputs=(0, 1), out_kind=ValueKind.TOKENS,
+                      attrs={"fn": "torch.nn.functional.linear", "args": args, "kwargs": kwargs})
+
+    x, w = {"$in": 0}, {"$in": 1}
+    assert _linear_wave_key(node((x, w), {})) == ("linear", 1, None, ValueKind.TOKENS)
+    assert _linear_wave_key(node((x, {"scale": 2}), {})) is None
+    assert _linear_wave_key(node((x, w), {"bias": {"scale": 2}})) is None
+    assert _linear_wave_key(node((x, w, {"scale": 2}), {})) is None
+
+
+class GatherOnce:
+    """A stand-in sharding adapter: each prepare all-gathers its input in place and counts the gathers per input."""
+
+    def __init__(self, tp: int) -> None:
+        self.tp, self.gathers = tp, {}
+
+    def prepare_call_module(self, env, node):
+        inp = node.inputs[0]
+        self.gathers[inp] = self.gathers.get(inp, 0) + 1
+        shard = env.values[inp]
+        env.values[inp] = type(shard)(torch.cat([shard.data] * self.tp, dim=-1), shard.kind)
+        return lambda: env.values.__setitem__(inp, shard)
+
+
+def test_a_call_module_wave_prepares_a_shared_sharded_input_once():
+    from nnsight.nnengine.executor import _CallModuleWave, _Env, _Val, _call_module_wave
+    from nnsight.nnengine.ir import IRNode, ValueKind
+
+    proj = nn.Linear(4, 3, dtype=torch.float64)
+    layout = BatchLayout(req_ids=("a", "b"), spans=((0, 2), (2, 5)), prompt_lengths=(2, 3), chunk_starts=(0, 0))
+    adapter = GatherOnce(tp=2)
+    env = _Env(layout=layout, device=torch.device("cpu"), model=nn.ModuleDict({"proj": proj}), plan=None, adapter=adapter)
+    shard, other = torch.randn(5, 2, dtype=torch.float64), torch.randn(5, 2, dtype=torch.float64)
+    env.values = {0: _Val(shard, ValueKind.TOKENS), 1: _Val(other, ValueKind.TOKENS)}
+    calls = tuple(
+        IRNode(id=nid, op="call_module", inputs=(inp,), out_kind=ValueKind.TOKENS, attrs={"module": "proj"})
+        for nid, inp in ((10, 0), (11, 0), (12, 1))
+    )
+    gen = _call_module_wave(env, _CallModuleWave(nodes=calls))
+    with pytest.raises(StopIteration):
+        next(gen)
+    assert adapter.gathers == {0: 1, 1: 1}
+    with torch.no_grad():
+        for nid, src in ((10, shard), (11, shard), (12, other)):
+            torch.testing.assert_close(env.values[nid].data, proj(torch.cat([src, src], dim=-1)), rtol=0, atol=1e-12)
+    assert env.values[0].data is shard and env.values[1].data is other  # restored after the wave

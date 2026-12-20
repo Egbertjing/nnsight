@@ -455,7 +455,7 @@ class _PhaseChecker:
         return (layer + 1, 1 if inner else 0 if site.port == "input" else 2)
 
     def _causality(self, node: IRNode) -> None:
-        if self.phase != "prefill" or not _later(node, self.graph.nodes, self.future):
+        if self.phase != "prefill" or self.graph.holistic or not _later(node, self.graph.nodes, self.future):
             return
         self.future.add(node.id)
         if node.op in ("write_site", "skip_site") and site_of(node).port in _TOKEN_PORTS:

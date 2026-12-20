@@ -13,6 +13,7 @@ from __future__ import annotations
 import inspect
 import os
 import sys
+import traceback
 from typing import Any, Callable
 
 import msgspec
@@ -63,11 +64,11 @@ def ctx_kind(flag: str, phase: str) -> ValueKind:
 
 
 class _TraceAbort(Exception):
-    def __init__(self, *, rule: str, reason: str) -> None:
+    def __init__(self, *, rule: str, reason: str, line: int | None = None) -> None:
         super().__init__(reason)
         self.rule = rule
         self.reason = reason
-        self.line = _user_line()
+        self.line = _user_line() if line is None else line
 
 
 def _user_line() -> int:
@@ -585,6 +586,15 @@ def _trace_phase(bound: BoundProgram, *, phase_fn: PhaseFn, phase: str, specs: t
     dsl._ACTIVE.append(tracer)
     try:
         phase_fn.fn(instance, **{param: available[param] for param in params})
+    except _TraceAbort:
+        raise
+    except Exception as err:
+        frames = list(traceback.walk_tb(err.__traceback__))
+        if frames and os.path.abspath(frames[-1][0].f_code.co_filename).startswith(_SKIP_DIRS[0] + os.sep):
+            raise  # NNEngine's own API check, e.g. assigning a module attribute other than .output/.input
+        # Code valid on real tensors but not on a Proxy (an isinstance check, numpy) runs in the sandbox.
+        line = next((lineno for frame, lineno in frames if frame.f_code is phase_fn.fn.__code__), None)
+        raise _TraceAbort(rule="trace_error", reason=f"{type(err).__name__}: {err}", line=line) from err
     finally:
         dsl._ACTIVE.pop()
     return PhaseGraph(
@@ -592,6 +602,7 @@ def _trace_phase(bound: BoundProgram, *, phase_fn: PhaseFn, phase: str, specs: t
         backward_mode=phase_fn.backward_mode,
         step_window=phase_fn.step_window,
         step_indices=phase_fn.step_indices,
+        holistic=phase_fn.holistic,
     )
 
 

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
+
 import msgspec
 import pytest
 import torch
 import torch.nn.functional as F
 
-from _nnengine_tiny import SCHEMA, LogitLens, Monitor, PooledReadout, Steer, attribution
+from _nnengine_tiny import SCHEMA, LogitLens, Monitor, PooledReadout, Steer, attribution, prompts, single_layout, tiny_model
 from nnsight.nnengine import (
     CompiledProgram,
     ModuleHandle,
@@ -26,11 +28,13 @@ from nnsight.nnengine import (
     prefill,
     prefill_program,
     program,
+    run_program_on_model,
     save,
     step,
     step_program,
     stop_if,
 )
+from nnsight.nnengine import trace as nnengine_trace
 
 TOKENS, REQUESTS, CONST = ValueKind.TOKENS, ValueKind.REQUESTS, ValueKind.CONST
 
@@ -210,6 +214,80 @@ def test_strict_trace_raises_with_the_fallback():
         BranchOnValue().trace(schema=SCHEMA, strict=True)
     assert raised.value.fallback.rule == "data_dependent_control_flow"
     assert raised.value.fallback.source_line == line_of("<branch on a value>")
+
+
+def _tensors_only(x):
+    if not isinstance(x, torch.Tensor):
+        raise TypeError(f"expected a torch.Tensor, got {type(x).__name__}")
+    return x * 2
+
+
+@program
+class TensorOnlyHelper:
+    @prefill
+    def body(self, model):
+        save("x", _tensors_only(model.decoder_blocks[0].output))  # <tensor-only helper>
+
+
+def test_an_exception_from_proxy_incompatible_code_falls_back():
+    result = TensorOnlyHelper().trace(schema=SCHEMA)
+    assert isinstance(result, TraceFallback)
+    assert (result.rule, result.source_line) == ("trace_error", line_of("<tensor-only helper>"))
+    assert result.reason.startswith("TypeError: expected a torch.Tensor")
+    with pytest.raises(TraceFallbackError) as raised:
+        TensorOnlyHelper().trace(schema=SCHEMA, strict=True)
+    assert raised.value.fallback == result
+
+
+# A helper whose code claims a directory beside the nnengine package (`.../nnengine_plugins/`), not inside it.
+_beside = {}
+exec(compile("def tensors_only(x):\n    raise TypeError('expected a torch.Tensor')\n",
+             os.path.dirname(nnengine_trace.__file__) + "_plugins/helper.py", "exec"), _beside)
+
+
+@program
+class SiblingDirectoryHelper:
+    @prefill
+    def body(self, model):
+        save("x", _beside["tensors_only"](model.decoder_blocks[0].output))  # <sibling-directory helper>
+
+
+def test_an_exception_from_a_directory_beside_the_package_falls_back():
+    result = SiblingDirectoryHelper().trace(schema=SCHEMA)
+    assert isinstance(result, TraceFallback)
+    assert (result.rule, result.source_line) == ("trace_error", line_of("<sibling-directory helper>"))
+
+
+@program
+class ReflectedPower:
+    @prefill
+    def body(self, model):
+        save("decayed", 0.9 ** model.decoder_blocks[1].output)
+
+
+def test_reflected_power_traces_and_runs():
+    ir = compiled(ReflectedPower()).ir
+    model, batch = tiny_model(), prompts(4, 7)
+    out = run_program_on_model(model, ir, prompts=batch)
+    for req, prompt in batch.items():
+        captured = {}
+        hook = model.decoder_blocks[1].register_forward_hook(lambda _m, _a, h: captured.setdefault("h", h))
+        with torch.no_grad():
+            model(prompt, single_layout(len(prompt)), {})
+        hook.remove()
+        assert torch.allclose(out[req].saves["decayed"][0], 0.9 ** captured["h"], atol=1e-10)
+
+
+@program
+class BogusParameter:
+    @prefill
+    def body(self, bogus):
+        save("x", bogus)
+
+
+def test_an_unknown_phase_parameter_raises_type_error():
+    with pytest.raises(TypeError, match="bogus"):
+        BogusParameter().trace(schema=SCHEMA)
 
 
 @program

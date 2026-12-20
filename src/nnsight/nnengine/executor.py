@@ -107,11 +107,22 @@ class _Val(msgspec.Struct, frozen=True):
 
 
 class _Env:
-    def __init__(self, *, layout: BatchLayout, device: torch.device, model: torch.nn.Module, plan: ChunkedPhasePlan | None) -> None:
+    def __init__(
+        self,
+        *,
+        layout: BatchLayout,
+        device: torch.device,
+        model: torch.nn.Module,
+        plan: ChunkedPhasePlan | None,
+        module_caller: Callable[[torch.nn.Module, torch.Tensor], Any] | None = None,
+        adapter: Any | None = None,
+    ) -> None:
         self.layout = layout
         self.model = model
         self.plan = plan
         self.device = device
+        self.module_caller = module_caller
+        self.adapter = adapter
         self.size = len(layout.req_ids)
         lengths = torch.tensor([end - start for start, end in layout.spans], device=device)
         self.owner = torch.repeat_interleave(torch.arange(self.size, device=device), lengths)
@@ -122,6 +133,7 @@ class _Env:
         self.starts = starts
         self.ends = torch.tensor([end for _, end in layout.spans], device=device)
         self.prompt_lengths = torch.tensor(layout.prompt_lengths, device=device)
+        self.phase: str = "decode" if layout.is_decode else "prefill"
         done = [c + (e - s) >= p for c, (s, e), p in zip(layout.chunk_starts, layout.spans, layout.prompt_lengths)]
         self.final = torch.tensor([layout.is_decode or d for d in done], device=device)
         self.active: torch.Tensor | None = None  # decode: the requests whose step the phase covers; None is all
@@ -375,6 +387,11 @@ class _ModuleCall(msgspec.Struct, frozen=True):
     module: Any
     tensor: Any
     mode: str
+    caller: Any = None
+
+
+def _invoke_module(module: Any, tensor: torch.Tensor, caller: Callable[[Any, torch.Tensor], Any] | None) -> Any:
+    return module(tensor) if caller is None else caller(module, tensor)
 
 
 def _call_module(env: _Env, node: IRNode) -> Generator[tuple, Any, _Val]:
@@ -385,10 +402,10 @@ def _call_module(env: _Env, node: IRNode) -> Generator[tuple, Any, _Val]:
         module, span = env.model.get_submodule(node.attrs["module"]), False
     if span and value.kind is TOKENS:
         # ponytail: span calls stay per request; coalescing them needs a module that takes joined spans with their sizes.
-        return _Val(torch.cat([module(value.data[start:end]) for start, end in env.layout.spans]), TOKENS)
+        return _Val(torch.cat([_invoke_module(module, value.data[start:end], env.module_caller) for start, end in env.layout.spans]), TOKENS)
     if env.coalesce and value.kind is not CONST and isinstance(value.data, torch.Tensor):
-        return _Val((yield ("call", _ModuleCall(module=module, tensor=value.data, mode="tokenwise"))), value.kind)
-    return _Val(module(value.data), value.kind)
+        return _Val((yield ("call", _ModuleCall(module=module, tensor=value.data, mode="tokenwise", caller=env.module_caller))), value.kind)
+    return _Val(_invoke_module(module, value.data, env.module_caller), value.kind)
 
 
 def _where(env: _Env, node: IRNode, value: _Val) -> torch.Tensor | None:
@@ -406,7 +423,7 @@ def _where(env: _Env, node: IRNode, value: _Val) -> torch.Tensor | None:
 def _record(table: Callable[[_Env], dict], *, detach: bool) -> Callable[[_Env, IRNode], None]:
     def run(env: _Env, node: IRNode) -> None:
         value = env.values[node.inputs[0]]
-        table(env)[node.attrs["name"]] = _Val(_map_out(value.data, lambda t: t.detach()), value.kind) if detach else value
+        table(env)[node.attrs["name"]] = _Val(_map_out(value.data, lambda t: t.detach().clone()), value.kind) if detach else value
         env.masks[(node.op, node.attrs["name"])] = _where(env, node, value)
 
     return run
@@ -418,7 +435,11 @@ def _getitem_tuple(env: _Env, node: IRNode) -> _Val:
 
 
 _HANDLERS: dict[str, Callable[[_Env, IRNode], _Val | None]] = {
-    "binding": lambda env, node: _Val(env.bindings[node.attrs["name"]], node.out_kind),
+    "binding": lambda env, node: (
+        _Val(env.bindings[node.attrs["name"]], node.out_kind)
+        if node.attrs["name"] in env.bindings
+        else None
+    ),
     "const": _const,
     "ctx_flag": _ctx_flag,
     "call_torch": _call_torch,
@@ -467,16 +488,375 @@ def _site(env: _Env, node: IRNode) -> Generator[tuple, Any, _Val | None]:
     return None
 
 
-def _program(env: _Env, graph: PhaseGraph) -> Generator[tuple, Any, None]:
-    for node in graph.nodes:
-        if node.op in _SITE_OPS:
-            out = yield from _site(env, node)
-        elif node.op == "call_module":
-            out = yield from _call_module(env, node)
+_SIDE_EFFECT_OPS = _SITE_OPS | {"write_state", "keep_for_backward", "backward_root"}
+
+
+class _CallModuleWave(msgspec.Struct, frozen=True):
+    nodes: tuple[IRNode, ...]
+
+
+class _LinearWave(msgspec.Struct, frozen=True):
+    nodes: tuple[IRNode, ...]
+
+
+class _CompiledSchedule(msgspec.Struct, frozen=True):
+    items: tuple[IRNode | _CallModuleWave | _LinearWave, ...]
+    free_after: tuple[tuple[int, ...], ...]
+
+
+def _module_target_key(node: IRNode) -> tuple[str, str]:
+    if "binding" in node.attrs:
+        return ("binding", node.attrs["binding"])
+    return ("module", node.attrs["module"])
+
+
+def _linear_wave_key(node: IRNode) -> tuple[str, int, int | None, ValueKind] | None:
+    if node.op != "call_torch" or node.out_kind is CONST:
+        return None
+    if base_name(node.attrs["fn"]) != "linear":
+        return None
+    args_t = node.attrs["args"]
+    kwargs_t = node.attrs["kwargs"]
+    if len(args_t) < 2 or not all(isinstance(a, dict) and "$in" in a for a in args_t[:2]):
+        return None
+    bias_t = args_t[2] if len(args_t) > 2 else kwargs_t.get("bias")
+    if bias_t is not None and not (isinstance(bias_t, dict) and "$in" in bias_t):
+        return None
+    w_id = node.inputs[args_t[1]["$in"]]
+    b_id = node.inputs[bias_t["$in"]] if bias_t is not None else None
+    return ("linear", w_id, b_id, node.out_kind)
+
+
+def _compile_schedule(graph: PhaseGraph) -> _CompiledSchedule:
+    nodes = graph.nodes
+    if not nodes:
+        return _CompiledSchedule(items=(), free_after=())
+
+    by_id = {n.id: n for n in nodes}
+    order_pos = {n.id: i for i, n in enumerate(nodes)}
+    consumers: dict[int, list[int]] = {n.id: [] for n in nodes}
+    for n in nodes:
+        for inp in n.inputs:
+            if inp in consumers:
+                consumers[inp].append(n.id)
+
+    # Duplicate save/export names stay anchored so their relative overwrite order never changes.
+    rec_counts: dict[tuple[str, str], int] = {}
+    for n in nodes:
+        if n.op in ("save", "export"):
+            key = (n.op, n.attrs["name"])
+            rec_counts[key] = rec_counts.get(key, 0) + 1
+
+    feeds_effect: set[int] = set()
+    stack: list[int] = []
+    for n in nodes:
+        if n.op in _SIDE_EFFECT_OPS or (
+            n.op in ("save", "export") and rec_counts[(n.op, n.attrs["name"])] > 1
+        ):
+            feeds_effect.add(n.id)
+            stack.append(n.id)
+    while stack:
+        cur = stack.pop()
+        for inp in by_id[cur].inputs:
+            if inp in by_id and inp not in feeds_effect:
+                feeds_effect.add(inp)
+                stack.append(inp)
+
+    # Identify pure-readout F.linear ops sharing a weight across >= 2 layers so they fuse into 1 GEMM.
+    lin_counts: dict[tuple, int] = {}
+    for n in nodes:
+        if n.id not in feeds_effect:
+            lkey = _linear_wave_key(n)
+            if lkey is not None:
+                lin_counts[lkey] = lin_counts.get(lkey, 0) + 1
+    fusible_lin_keys = {k for k, cnt in lin_counts.items() if cnt >= 2}
+
+    # Sink pure readout call_module / shared-weight linear subgraphs (and their pure descendants) to end-of-step.
+    # Pre-wave ops (e.g. index_tokens / segment_reduce) stay anchored so [T, d] is compressed immediately.
+    sinkable: set[int] = set()
+    fstack: list[int] = []
+    for n in nodes:
+        if n.id in feeds_effect:
+            continue
+        is_mod = n.op == "call_module" and n.out_kind is not CONST
+        is_lin = _linear_wave_key(n) in fusible_lin_keys
+        if is_mod or is_lin:
+            sinkable.add(n.id)
+            fstack.append(n.id)
+    while fstack:
+        cur = fstack.pop()
+        for cid in consumers[cur]:
+            if cid not in sinkable and cid not in feeds_effect:
+                sinkable.add(cid)
+                fstack.append(cid)
+
+    items: list[IRNode | _CallModuleWave | _LinearWave] = [n for n in nodes if n.id not in sinkable]
+    done: set[int] = {n.id for n in nodes if n.id not in sinkable}
+    remaining = set(sinkable)
+
+    while remaining:
+        ready = sorted(
+            (nid for nid in remaining if all(inp in done for inp in by_id[nid].inputs)),
+            key=lambda nid: order_pos[nid],
+        )
+        # Drain non-wave ops first so downstream linear / call_module waves align completely.
+        non_wave = [
+            nid
+            for nid in ready
+            if by_id[nid].op != "call_module" and _linear_wave_key(by_id[nid]) not in fusible_lin_keys
+        ]
+        if non_wave:
+            for nid in non_wave:
+                items.append(by_id[nid])
+                done.add(nid)
+                remaining.remove(nid)
+            continue
+        first = by_id[ready[0]]
+        if first.op == "call_module":
+            target = _module_target_key(first)
+            wave_ids = [
+                nid for nid in ready if by_id[nid].op == "call_module" and _module_target_key(by_id[nid]) == target
+            ]
+            if len(wave_ids) >= 2:
+                items.append(_CallModuleWave(nodes=tuple(by_id[nid] for nid in wave_ids)))
+            else:
+                items.append(first)
         else:
-            out = _HANDLERS[node.op](env, node)
-        if out is not None:
-            env.values[node.id] = out
+            ltarget = _linear_wave_key(first)
+            wave_ids = [nid for nid in ready if _linear_wave_key(by_id[nid]) == ltarget]
+            if len(wave_ids) >= 2:
+                items.append(_LinearWave(nodes=tuple(by_id[nid] for nid in wave_ids)))
+            else:
+                items.append(first)
+        for nid in wave_ids:
+            done.add(nid)
+            remaining.remove(nid)
+
+    last_use: dict[int, int] = {}
+    for idx, item in enumerate(items):
+        if isinstance(item, (_CallModuleWave, _LinearWave)):
+            for n in item.nodes:
+                for inp in n.inputs:
+                    if inp in by_id:
+                        last_use[inp] = idx
+                last_use.setdefault(n.id, idx)
+        else:
+            for inp in item.inputs:
+                if inp in by_id:
+                    last_use[inp] = idx
+            last_use.setdefault(item.id, idx)
+
+    by_free: list[list[int]] = [[] for _ in items]
+    for nid, end_idx in last_use.items():
+        by_free[end_idx].append(nid)
+    return _CompiledSchedule(
+        items=tuple(items),
+        free_after=tuple(tuple(ids) for ids in by_free),
+    )
+
+
+def _request_bias(b: torch.Tensor, size: int, rank: int) -> torch.Tensor:
+    """A per-request bias ([G] scalar or [G, out] vector) shaped to broadcast over a rank-`rank` [G, ...] output."""
+    if b.dim() == 1:
+        return b.reshape(size, *[1] * (rank - 1))
+    return b.reshape(size, *[1] * (rank - 2), b.shape[-1])
+
+
+def _eval_linear_wave(env: _Env, wave: _LinearWave) -> None:
+    first = wave.nodes[0]
+    args_t = first.attrs["args"]
+    kwargs_t = first.attrs["kwargs"]
+    w_val = env.values[first.inputs[args_t[1]["$in"]]]
+    bias_t = args_t[2] if len(args_t) > 2 else kwargs_t.get("bias")
+    b_val = env.values[first.inputs[bias_t["$in"]]] if isinstance(bias_t, dict) else None
+
+    # Only fuse 2D weights ([out, in] for CONST, or [G, out, in] for REQUESTS).
+    w_t = w_val.data
+    can_fuse_req = (
+        first.out_kind is REQUESTS
+        and isinstance(w_t, torch.Tensor)
+        and ((w_val.kind is CONST and w_t.dim() == 2) or (w_val.kind is REQUESTS and w_t.dim() == 3))
+        and (b_val is None or b_val.kind is CONST or (isinstance(b_val.data, torch.Tensor) and b_val.data.dim() in (1, 2)))
+    )
+    # A per-request bias ([G] scalar or [G, out] vector) is added after the GEMM, row g getting b[g].
+    req_bias = b_val is not None and b_val.kind is REQUESTS and env.size > 1
+    can_fuse_tok = (
+        first.out_kind is TOKENS
+        and w_val.kind is CONST
+        and isinstance(w_t, torch.Tensor)
+        and w_t.dim() == 2
+        and (b_val is None or b_val.kind is CONST)
+    )
+    if not (can_fuse_req or can_fuse_tok):
+        for n in wave.nodes:
+            env.values[n.id] = _call_torch(env, n)
+        return
+
+    buckets: dict[tuple, list[tuple[IRNode, torch.Tensor]]] = {}
+    singles: list[IRNode] = []
+    for n in wave.nodes:
+        x_val = env.values[n.inputs[n.attrs["args"][0]["$in"]]]
+        x_t = x_val.data
+        if not isinstance(x_t, torch.Tensor) or x_t.dim() < 2 or x_val.kind is not first.out_kind:
+            singles.append(n)
+            continue
+        key = (x_t.dtype, x_t.device, tuple(x_t.shape[1:]))
+        buckets.setdefault(key, []).append((n, x_t))
+
+    for n in singles:
+        env.values[n.id] = _call_torch(env, n)
+
+    for group in buckets.values():
+        if len(group) == 1:
+            env.values[group[0][0].id] = _call_torch(env, group[0][0])
+            continue
+        nodes_g = [n for n, _ in group]
+        xs = [x for _, x in group]
+        if can_fuse_req:
+            if w_val.kind is CONST or env.size == 1:
+                w2d = w_t[0] if w_val.kind is REQUESTS else w_t
+                if b_val is None or req_bias:
+                    b1d = None
+                else:
+                    b1d = b_val.data[0] if b_val.kind is REQUESTS else b_val.data
+                sizes = [x.shape[0] for x in xs]
+                out = torch.nn.functional.linear(torch.cat(xs, dim=0), w2d, b1d)
+                for n, piece in zip(nodes_g, torch.split(out, sizes, dim=0)):
+                    if req_bias:
+                        piece = piece + _request_bias(b_val.data, env.size, piece.dim())
+                    env.values[n.id] = _Val(piece, REQUESTS)
+            else:
+                # [G, K, *rest, in] -> flatten inner dims to [G, K*rest, in] for one bmm.
+                lead = xs[0].shape[1:-1]
+                k_len = len(xs)
+                x_stack = torch.stack(xs, dim=1).reshape(env.size, -1, xs[0].shape[-1])
+                out = torch.bmm(x_stack, w_t.transpose(-1, -2)).reshape(env.size, k_len, *lead, w_t.shape[1])
+                if b_val is not None:
+                    out = out + (_request_bias(b_val.data, env.size, out.dim()) if req_bias else b_val.data)
+                for n, piece in zip(nodes_g, out.unbind(dim=1)):
+                    env.values[n.id] = _Val(piece, REQUESTS)
+        else:
+            b1d = b_val.data if b_val is not None else None
+            sizes = [x.shape[0] for x in xs]
+            out = torch.nn.functional.linear(torch.cat(xs, dim=0), w_t, b1d)
+            for n, piece in zip(nodes_g, torch.split(out, sizes, dim=0)):
+                env.values[n.id] = _Val(piece, TOKENS)
+
+
+def _split_wave_output(out: Any, sizes: list[int]) -> list[Any] | None:
+    rows, rest = (out[0], out[1:]) if isinstance(out, tuple) and out else (out, None)
+    if not isinstance(rows, torch.Tensor) or rows.dim() == 0 or rows.shape[0] != sum(sizes):
+        return None
+    if rest is not None and any(t.dim() >= 2 for t in _flat_tensors(rest)):
+        return None
+    pieces = list(torch.split(rows, sizes, dim=0))
+    return pieces if rest is None else [(piece, *rest) for piece in pieces]
+
+
+def _call_module_wave(env: _Env, wave: _CallModuleWave) -> Generator[tuple, Any, None]:
+    first = wave.nodes[0]
+    if "binding" in first.attrs:
+        module, is_span = env.modules[first.attrs["binding"]], first.attrs["binding"] in env.span_modules
+    else:
+        module, is_span = env.model.get_submodule(first.attrs["module"]), False
+
+    adapter = env.adapter
+    restores: list[Callable[[], None]] = []
+    if adapter is not None:
+        prepared: set[int] = set()
+        for n in wave.nodes:
+            # prepare replaces the input value in place (e.g. a TP all_gather); a shared input is prepared once.
+            if n.inputs[0] in prepared:
+                continue
+            prepared.add(n.inputs[0])
+            r = adapter.prepare_call_module(env, n)
+            if r is not None:
+                restores.append(r)
+    try:
+        if is_span:
+            for n in wave.nodes:
+                env.values[n.id] = yield from _call_module(env, n)
+            return
+
+        buckets: dict[tuple, list[IRNode]] = {}
+        singles: list[IRNode] = []
+        for n in wave.nodes:
+            val = env.values[n.inputs[0]]
+            if val.kind is CONST or not isinstance(val.data, torch.Tensor) or val.data.dim() == 0:
+                singles.append(n)
+            else:
+                key = (val.data.dtype, val.data.device, tuple(val.data.shape[1:]))
+                buckets.setdefault(key, []).append(n)
+
+        for n in singles:
+            env.values[n.id] = yield from _call_module(env, n)
+
+        for group in buckets.values():
+            if len(group) == 1:
+                env.values[group[0].id] = yield from _call_module(env, group[0])
+                continue
+            tensors = [env.values[n.inputs[0]].data for n in group]
+            sizes = [t.shape[0] for t in tensors]
+            cat_in = torch.cat(tensors, dim=0)
+            if env.coalesce:
+                out = yield (
+                    "call",
+                    _ModuleCall(module=module, tensor=cat_in, mode="tokenwise", caller=env.module_caller),
+                )
+            else:
+                try:
+                    out = _invoke_module(module, cat_in, env.module_caller)
+                except Exception:
+                    out = None
+            pieces = None if out is None else _split_wave_output(out, sizes)
+            if pieces is None:
+                for n in group:
+                    env.values[n.id] = yield from _call_module(env, n)
+            else:
+                for n, piece in zip(group, pieces):
+                    env.values[n.id] = _Val(piece, n.out_kind)
+    finally:
+        for r in reversed(restores):
+            r()
+
+
+def _program(
+    env: _Env,
+    graph: PhaseGraph,
+    schedule: _CompiledSchedule | None = None,
+) -> Generator[tuple, Any, None]:
+    sched = schedule if schedule is not None else _compile_schedule(graph)
+    adapter = env.adapter
+    for item, free_ids in zip(sched.items, sched.free_after):
+        if isinstance(item, _CallModuleWave):
+            yield from _call_module_wave(env, item)
+        elif isinstance(item, _LinearWave):
+            if adapter is not None:
+                for node in item.nodes:
+                    out = adapter.eval_node(env, node, lambda e=env, n=node: _HANDLERS[n.op](e, n))
+                    if out is not None:
+                        env.values[node.id] = out
+            else:
+                _eval_linear_wave(env, item)
+        else:
+            node = item
+            if node.op in _SITE_OPS:
+                out = yield from _site(env, node)
+            elif node.op == "call_module":
+                restore = adapter.prepare_call_module(env, node) if adapter is not None else None
+                try:
+                    out = yield from _call_module(env, node)
+                finally:
+                    if restore is not None:
+                        restore()
+            elif adapter is not None:
+                out = adapter.eval_node(env, node, lambda e=env, n=node: _HANDLERS[n.op](e, n))
+            else:
+                out = _HANDLERS[node.op](env, node)
+            if out is not None:
+                env.values[node.id] = out
+        for nid in free_ids:
+            env.values.pop(nid, None)
 
 
 class _Driver:
@@ -533,9 +913,27 @@ def _install(model: torch.nn.Module, graph: PhaseGraph, driver: _Driver) -> list
 
 def _batched_vjp(roots: list, tensors: list) -> list:
     flat = torch.cat([root.reshape(root.shape[0], -1) for root in roots], 1)
-    # ponytail: one backward per root component; is_grads_batched when components are many
-    per = [torch.autograd.grad(flat[:, k].sum(), tensors, retain_graph=True) for k in range(flat.shape[1])]
-    return [torch.stack([grads[i] for grads in per], 1) for i in range(len(tensors))]
+    g_size, k_size = flat.shape
+    if k_size > 1:
+        eye = torch.eye(k_size, dtype=flat.dtype, device=flat.device).unsqueeze(1).expand(k_size, g_size, k_size)
+        try:
+            grads = torch.autograd.grad(
+                flat, tensors, grad_outputs=eye, is_grads_batched=True, retain_graph=True, allow_unused=True
+            )
+            out = []
+            for grad, tensor in zip(grads, tensors):
+                if grad is None:
+                    out.append(torch.zeros((tensor.shape[0], k_size, *tensor.shape[1:]), dtype=tensor.dtype, device=tensor.device))
+                else:
+                    out.append(grad.movedim(0, 1))
+            return out
+        except RuntimeError:
+            pass
+    per = [torch.autograd.grad(flat[:, k].sum(), tensors, retain_graph=True, allow_unused=True) for k in range(k_size)]
+    return [
+        torch.stack([torch.zeros_like(tensors[i]) if grads[i] is None else grads[i] for grads in per], 1)
+        for i in range(len(tensors))
+    ]
 
 
 def _token_rows(layout: BatchLayout, name: str, tensors: list[torch.Tensor]) -> torch.Tensor:
@@ -589,9 +987,9 @@ class OpenStep:
     an engine hooks.
     """
 
-    def __init__(self, *, env: _Env, graph: PhaseGraph) -> None:
+    def __init__(self, *, env: _Env, graph: PhaseGraph, schedule: _CompiledSchedule | None = None) -> None:
         self.env = env
-        self.driver = _Driver(_program(env, graph))
+        self.driver = _Driver(_program(env, graph, schedule))
         keys = {_site_key(n) for n in graph.nodes if n.op in ("read_site", "write_site", "skip_site")}
         self.sites = frozenset(key for key in keys if key[0])
 
@@ -620,7 +1018,7 @@ def _joined(calls: list[_ModuleCall]) -> list[Any]:
         return [None]
     sizes = [call.tensor.shape[0] for call in calls]
     try:
-        out = calls[0].module(torch.cat([call.tensor for call in calls]))
+        out = _invoke_module(calls[0].module, torch.cat([call.tensor for call in calls]), calls[0].caller)
     except Exception:  # a bad row: each program calls on its own rows, so only its own step fails
         return [None] * len(calls)
     rows, rest = (out[0], out[1:]) if isinstance(out, tuple) and out else (out, None)
@@ -651,7 +1049,7 @@ def run_module_calls(steps: list[OpenStep]) -> dict[int, Exception]:
         calls = [steps[index].driver.call() for index in indices]
         for index, call, out in zip(indices, calls, _joined(calls)):
             try:
-                steps[index].driver.resume(call.module(call.tensor) if out is None else out)
+                steps[index].driver.resume(_invoke_module(call.module, call.tensor, call.caller) if out is None else out)
             except Exception as error:
                 errors[index] = error
     return errors
@@ -664,15 +1062,34 @@ class StepExecutor:
     has none (HOLISTIC), a prefill step must hold each request's whole prompt.
     """
 
-    def __init__(self, model: torch.nn.Module, ir: ProgramIR, *, chunk_plan: ChunkedPhasePlan | None = None) -> None:
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        ir: ProgramIR,
+        *,
+        chunk_plan: ChunkedPhasePlan | None = None,
+        module_caller: Callable[[torch.nn.Module, torch.Tensor], Any] | None = None,
+        adapter: Any | None = None,
+    ) -> None:
         self.model = model
         self.ir = ir
         self.plan = chunk_plan if chunk_plan is not None else lower_chunked_prefill(ir)
+        self.module_caller = module_caller
+        self.adapter = adapter
         self.continuations: dict[str, ContinuationState] = {}
         self.saves: dict[str, dict[str, list]] = {}
         self.exports: dict[str, dict[str, list]] = {}
         self.stopped: set[str] = set()
         self._pending: dict[str, dict[str, dict[str, list]]] = {"save": {}, "export": {}}
+        self._schedules: dict[int, _CompiledSchedule] = {}
+
+    def _schedule_for(self, graph: PhaseGraph) -> _CompiledSchedule:
+        key = id(graph)
+        sched = self._schedules.get(key)
+        if sched is None:
+            sched = _compile_schedule(graph)
+            self._schedules[key] = sched
+        return sched
 
     def step(
         self,
@@ -702,6 +1119,8 @@ class StepExecutor:
         bindings: dict[str, dict[str, Any]],
         device: torch.device,
         snapshots: dict[str, tuple[int, ...]] | None = None,
+        allow_backward: bool = False,
+        grad_bindings: bool = False,
     ) -> OpenStep:
         """Open one step whose forward an engine runs itself; feed it each site with ``OpenStep.visit``, then call ``end``.
 
@@ -710,18 +1129,20 @@ class StepExecutor:
         per request, prefix lengths at which ``end`` returns the
         ContinuationState the request would hold had its prefill stopped there
         (``StepResult.snapshots``); a length outside this step's rows is
-        skipped. A program with a backward phase needs the executor's own
-        forward and is refused.
+        skipped. A program with a backward phase is refused unless
+        ``allow_backward=True`` is passed by an engine driving autograd itself.
         """
-        if self.ir.backward is not None:
+        if self.ir.backward is not None and not allow_backward:
             raise ValueError(f"{self.ir.name} has a backward phase, which needs StepExecutor.step")
-        env, graph = self._open(layout=layout, bindings=bindings, device=device)
+        env, graph = self._open(layout=layout, bindings=bindings, device=device, grad_bindings=grad_bindings)
         self._cuts(env, snapshots or {})
-        return OpenStep(env=env, graph=graph)
+        return OpenStep(env=env, graph=graph, schedule=self._schedule_for(graph))
 
     def end(self, open_step: OpenStep, *, logits: torch.Tensor, samples: torch.Tensor) -> StepResult:
-        """Close a step from ``begin`` once its logits and samples were visited; commits state and collects values."""
+        """Close a step from ``begin`` once its logits and samples were visited; runs backward (if active), commits state and collects values."""
         open_step.driver.finish("the forward")
+        if self.ir.backward is not None and open_step.env.roots:
+            self._backward(open_step.env)
         return self._close(open_step.env, logits, samples)
 
     def output(self, req: str, *, release: bool = False) -> RequestOutput:
@@ -769,9 +1190,23 @@ class StepExecutor:
                     out.setdefault(req, {})[at] = msgspec.structs.replace(old, computed_tokens=at, state=state)
         return out
 
-    def _open(self, *, layout: BatchLayout, bindings: dict[str, dict[str, Any]], device: torch.device) -> tuple[_Env, PhaseGraph]:
+    def _open(
+        self,
+        *,
+        layout: BatchLayout,
+        bindings: dict[str, dict[str, Any]],
+        device: torch.device,
+        grad_bindings: bool = False,
+    ) -> tuple[_Env, PhaseGraph]:
         graph = (self.ir.decode if layout.is_decode else self.ir.prefill) or PhaseGraph(nodes=())
-        env = _Env(layout=layout, device=device, model=self.model, plan=None if layout.is_decode else self.plan)
+        env = _Env(
+            layout=layout,
+            device=device,
+            model=self.model,
+            plan=None if layout.is_decode else self.plan,
+            module_caller=self.module_caller,
+            adapter=self.adapter,
+        )
         if layout.is_decode:
             graph = _window(env, graph)
         whole = bool(env.final.all()) and not any(c > 0 for c in layout.chunk_starts)
@@ -780,9 +1215,25 @@ class StepExecutor:
         for req, start in zip(layout.req_ids, layout.chunk_starts):
             if req not in self.continuations:  # a request served a cached prefix starts past it
                 self.continuations[req] = ContinuationState(request_id=req, ir_hash=self.ir.ir_hash, step=0, computed_tokens=start, state={})
-        self._bind(env, graph, bindings)
-        self._gather(env)
+        kept_bindings, kept_states = (
+            self._kept_inputs(graph) if grad_bindings and self.ir.backward is not None else (frozenset(), frozenset())
+        )
+        self._bind(env, graph, bindings, kept_bindings=kept_bindings)
+        self._gather(env, kept_states=kept_states)
         return env, graph
+
+    def _kept_inputs(self, graph: PhaseGraph) -> tuple[frozenset[str], frozenset[str]]:
+        by_id = {node.id: node for node in graph.nodes}
+        kept_bindings: set[str] = set()
+        kept_states: set[str] = set()
+        for node in graph.nodes:
+            if node.op == "keep_for_backward":
+                src = by_id[node.inputs[0]]
+                if src.op == "binding":
+                    kept_bindings.add(src.attrs["name"])
+                elif src.op == "read_state":
+                    kept_states.add(src.attrs["name"])
+        return frozenset(kept_bindings), frozenset(kept_states)
 
     def _close(self, env: _Env, logits: torch.Tensor, samples: torch.Tensor) -> StepResult:
         layout = env.layout
@@ -799,10 +1250,22 @@ class StepExecutor:
             saves=saves, exports=exports, logits=logits.detach(), samples=samples.detach(), stopped=stopped, snapshots=snapshots
         )
 
-    def _bind(self, env: _Env, graph: PhaseGraph, bindings: dict[str, dict[str, Any]]) -> None:
-        # Only the tensors this phase reads: a TokenTensor covers the prompt, not the decode steps.
+    def _bind(
+        self,
+        env: _Env,
+        graph: PhaseGraph,
+        bindings: dict[str, dict[str, Any]],
+        *,
+        kept_bindings: frozenset[str] = frozenset(),
+    ) -> None:
+        # Only bind tensors actually consumed in this phase (dead binding nodes in decode are skipped).
         graphs = (graph, self.ir.backward) if self.ir.backward is not None else (graph,)
-        read = {node.attrs["name"] for g in graphs for node in g.nodes if node.op == "binding"}
+        read: set[str] = set()
+        for g in graphs:
+            used_ids = {inp for n in g.nodes for inp in n.inputs}
+            for node in g.nodes:
+                if node.op == "binding" and node.id in used_ids:
+                    read.add(node.attrs["name"])
         for spec in self.ir.bindings:
             if spec.kind != "module" and spec.name not in read:
                 continue
@@ -817,20 +1280,28 @@ class StepExecutor:
             dtype = _DTYPES[spec.dtype] if spec.dtype is not None else None
             tensors = [torch.as_tensor(value, dtype=dtype) for value in given]
             if spec.kind == "token_tensor":
-                env.bindings[spec.name] = _token_rows(env.layout, spec.name, tensors).to(env.device)
+                packed = _token_rows(env.layout, spec.name, tensors).to(env.device)
             else:
-                env.bindings[spec.name] = torch.stack(tensors).to(env.device)
+                packed = torch.stack(tensors).to(env.device)
+            if env.adapter is not None:
+                packed = env.adapter.prepare_binding(spec, packed)
+            if spec.name in kept_bindings and packed.is_floating_point():
+                packed = packed.detach().requires_grad_(True)
+            env.bindings[spec.name] = packed
 
-    def _gather(self, env: _Env) -> None:
+    def _gather(self, env: _Env, *, kept_states: frozenset[str] = frozenset()) -> None:
         stored = [self.continuations[req].state for req in env.layout.req_ids]
         env.stored = stored
         for spec in self.ir.states:
             dtype = _DTYPES[spec.dtype]
             rows = [held[spec.name] if spec.name in held else torch.full(spec.shape, spec.init_value, dtype=dtype) for held in stored]
-            env.states[spec.name] = torch.stack(rows).to(device=env.device, dtype=dtype)
+            packed = torch.stack(rows).to(device=env.device, dtype=dtype)
+            if spec.name in kept_states and packed.is_floating_point():
+                packed = packed.detach().requires_grad_(True)
+            env.states[spec.name] = packed
 
     def _forward(self, env: _Env, graph: PhaseGraph, input_ids: torch.Tensor, kv: dict) -> tuple:
-        driver = _Driver(_program(env, graph))
+        driver = _Driver(_program(env, graph, self._schedule_for(graph)))
         handles = _install(self.model, graph, driver)
         try:
             out = self.model(input_ids, env.layout, kv)
@@ -849,7 +1320,8 @@ class StepExecutor:
         if not all(tensor.requires_grad for tensor in tensors):
             raise RuntimeError("A kept value does not require grad; the model's parameters must require grad")
         env.values = {}  # the backward graph numbers its nodes afresh
-        driver = _Driver(_program(env, graph))
+        env.phase = "backward"
+        driver = _Driver(_program(env, graph, self._schedule_for(graph)))
         total = sum(root.sum() for root in env.roots)
         if graph.backward_mode == "standard_dx":
             # Tensor hooks fire in reverse forward order; a hook's return value replaces the gradient.

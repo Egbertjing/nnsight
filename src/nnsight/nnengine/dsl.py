@@ -156,11 +156,16 @@ class PhaseFn(msgspec.Struct, frozen=True):
     backward_mode: str | None = None
     step_window: tuple[int, int | None] | None = None
     step_indices: tuple[int, ...] | None = None
+    holistic: bool = False
 
 
-def prefill(fn: Callable) -> PhaseFn:
-    """Trace ``fn`` as the prefill phase."""
-    return PhaseFn(fn=fn, phases=("prefill",))
+def prefill(fn: Callable | None = None, *, holistic: bool = False) -> PhaseFn | Callable[[Callable], PhaseFn]:
+    """Trace ``fn`` as the prefill phase; ``holistic=True`` permits whole-prompt causal writes without chunking."""
+
+    def wrap(method: Callable) -> PhaseFn:
+        return PhaseFn(fn=method, phases=("prefill",), holistic=bool(holistic))
+
+    return wrap(fn) if fn is not None else wrap
 
 
 def _steps(steps: slice | Iterable[int] | None) -> dict[str, Any]:
