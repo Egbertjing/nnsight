@@ -18,6 +18,7 @@ For each workload we:
 
 from __future__ import annotations
 
+import msgspec
 import pytest
 import torch
 import torch.nn.functional as F
@@ -39,6 +40,7 @@ from nnsight.nnengine import (
     Factorizability,
     KVEffect,
     ModuleHandle,
+    NNEngineExportSink,
     Scalar,
     State,
     StepExecutor,
@@ -52,6 +54,7 @@ from nnsight.nnengine import (
     keep_for_backward,
     prefill,
     program,
+    read_export,
     run_program_on_model,
     save,
     step,
@@ -82,6 +85,20 @@ def _assert_output_parity(batched, single, *, atol: float = 1e-10, check_tokens:
             assert torch.allclose(b, s, atol=atol), (name, (b - s).abs().max().item())
 
 
+def _run(model, ir, *, export_dir=None, **kwargs) -> dict:
+    """``run_program_on_model``; with ``export_dir``, exports go to a disk sink there and come back read from disk."""
+    if export_dir is None:
+        return run_program_on_model(model, ir, **kwargs)
+    sink = NNEngineExportSink(str(export_dir), capacity=16 << 20, staging=16 << 20, shards=2)
+    try:
+        out = run_program_on_model(model, ir, export_sink=sink, **kwargs)
+        sink.flush()
+    finally:
+        sink.close()
+    assert all(isinstance(h, dict) for o in out.values() for hs in o.exports.values() for h in hs)
+    return {req: msgspec.structs.replace(o, exports={name: read_export(h) for name, h in o.exports.items()}) for req, o in out.items()}
+
+
 def _check_batched_and_chunked_parity(
     model,
     compiled: CompiledProgram,
@@ -91,15 +108,16 @@ def _check_batched_and_chunked_parity(
     max_new_tokens: int = 0,
     chunk_size: int | None = 2,
     atol: float = 1e-10,
+    export_dir=None,
 ) -> dict:
     """Run batched (and chunked when STATELESS/STREAMING) and verify parity against single-request runs."""
-    out_batched = run_program_on_model(
-        model, compiled.ir, prompts=batch, bindings=bindings, max_new_tokens=max_new_tokens
+    out_batched = _run(
+        model, compiled.ir, prompts=batch, bindings=bindings, max_new_tokens=max_new_tokens, export_dir=export_dir
     )
     for req, prompt in batch.items():
         req_bind = {req: bindings[req]} if bindings is not None else None
-        out_single = run_program_on_model(
-            model, compiled.ir, prompts={req: prompt}, bindings=req_bind, max_new_tokens=max_new_tokens
+        out_single = _run(
+            model, compiled.ir, prompts={req: prompt}, bindings=req_bind, max_new_tokens=max_new_tokens, export_dir=export_dir
         )[req]
         _assert_output_parity(out_batched[req], out_single, atol=atol)
 
@@ -107,13 +125,14 @@ def _check_batched_and_chunked_parity(
         Factorizability.STATELESS,
         Factorizability.STREAMING,
     ):
-        out_chunked = run_program_on_model(
+        out_chunked = _run(
             model,
             compiled.ir,
             prompts=batch,
             bindings=bindings,
             chunk_size=chunk_size,
             max_new_tokens=max_new_tokens,
+            export_dir=export_dir,
         )
         for req in batch:
             _assert_output_parity(out_chunked[req], out_batched[req], atol=atol)
@@ -1006,7 +1025,7 @@ class JacobianExport:
 
 
 class TestW11JacobianExport:
-    def test_layer_to_layer_jacobian_export_backward_parity(self):
+    def test_layer_to_layer_jacobian_export_backward_parity(self, tmp_path):
         compiled = JacobianExport(src_layer=0, dst_layer=2).trace(schema=SCHEMA)
         assert isinstance(compiled, CompiledProgram), compiled
         c = compiled.contract
@@ -1017,7 +1036,7 @@ class TestW11JacobianExport:
 
         model = tiny_model()
         batch = prompts(5, 7, 3)
-        out = _check_batched_and_chunked_parity(model, compiled, batch=batch, chunk_size=None)
+        out = _check_batched_and_chunked_parity(model, compiled, batch=batch, chunk_size=None, export_dir=tmp_path)
 
         # Verify exact [T, WIDTH, WIDTH] and [WIDTH, WIDTH] Jacobians against torch.autograd.grad
         for req, prompt in batch.items():
@@ -1060,7 +1079,7 @@ class AttentionPatternAllLayers:
 
 
 class TestW12AttentionPattern:
-    def test_all_layers_attention_pattern_compiles_and_matches(self):
+    def test_all_layers_attention_pattern_compiles_and_matches(self, tmp_path):
         compiled = AttentionPatternAllLayers(num_layers=DEPTH).trace(schema=SCHEMA)
         assert isinstance(compiled, CompiledProgram), compiled
         c = compiled.contract
@@ -1071,9 +1090,9 @@ class TestW12AttentionPattern:
 
         model = tiny_model()
         batch = prompts(4, 8, 5)
-        out = run_program_on_model(model, compiled.ir, prompts=batch)
+        out = _run(model, compiled.ir, prompts=batch, export_dir=tmp_path)
         for req, prompt in batch.items():
-            alone = run_program_on_model(model, compiled.ir, prompts={req: prompt})[req]
+            alone = _run(model, compiled.ir, prompts={req: prompt}, export_dir=tmp_path)[req]
             for layer in range(DEPTH):
                 batched_p = out[req].exports[f"probs_{layer}"][0]
                 single_p = alone.exports[f"probs_{layer}"][0]
@@ -1099,7 +1118,7 @@ class ActivationExportAllLayers:
 
 
 class TestW13ActivationExport:
-    def test_all_layers_activation_export_parity_and_chunking(self):
+    def test_all_layers_activation_export_parity_and_chunking(self, tmp_path):
         compiled = ActivationExportAllLayers(num_layers=DEPTH).trace(schema=SCHEMA)
         assert isinstance(compiled, CompiledProgram), compiled
         c = compiled.contract
@@ -1110,7 +1129,7 @@ class TestW13ActivationExport:
 
         model = tiny_model()
         batch = prompts(5, 9, 4)
-        out = _check_batched_and_chunked_parity(model, compiled, batch=batch, chunk_size=3)
+        out = _check_batched_and_chunked_parity(model, compiled, batch=batch, chunk_size=3, export_dir=tmp_path)
         for req, prompt in batch.items():
             resids = _capture_residuals(model, prompt)
             for layer in range(DEPTH):
@@ -1132,7 +1151,7 @@ class DecodeCaptureAllLayers:
 
 
 class TestW14DecodeCapture:
-    def test_all_layers_decode_capture_parity_and_chunking(self):
+    def test_all_layers_decode_capture_parity_and_chunking(self, tmp_path):
         compiled = DecodeCaptureAllLayers(num_layers=DEPTH).trace(schema=SCHEMA)
         assert isinstance(compiled, CompiledProgram), compiled
         c = compiled.contract
@@ -1145,7 +1164,9 @@ class TestW14DecodeCapture:
 
         model = tiny_model()
         batch = prompts(4, 7, 3)
-        out = _check_batched_and_chunked_parity(model, compiled, batch=batch, max_new_tokens=5, chunk_size=2)
+        out = _check_batched_and_chunked_parity(
+            model, compiled, batch=batch, max_new_tokens=5, chunk_size=2, export_dir=tmp_path
+        )
         for req in batch:
             for layer in range(DEPTH):
                 assert len(out[req].exports[f"resid_{layer}"]) == 5
@@ -1242,7 +1263,7 @@ class CircuitTracerKernelFreezeAttempt:
 
 
 class TestW15CircuitTracer:
-    def test_multi_layer_transcoder_replacement_and_topk_vjp_parity(self):
+    def test_multi_layer_transcoder_replacement_and_topk_vjp_parity(self, tmp_path):
         compiled = CircuitTracerTopKLogits(num_layers=DEPTH, top_k=3).trace(schema=SCHEMA)
         assert isinstance(compiled, CompiledProgram), compiled
         c = compiled.contract
@@ -1265,7 +1286,9 @@ class TestW15CircuitTracer:
             }
             for req in batch
         }
-        out = _check_batched_and_chunked_parity(model, compiled, batch=batch, bindings=bindings, chunk_size=None)
+        out = _check_batched_and_chunked_parity(
+            model, compiled, batch=batch, bindings=bindings, chunk_size=None, export_dir=tmp_path
+        )
 
         # Verify forward equivalence (y_hat + (y - y_hat).detach() == y) and exact VJP parity
         for req, prompt in batch.items():

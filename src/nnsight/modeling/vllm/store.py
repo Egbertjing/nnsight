@@ -287,11 +287,19 @@ class Store:
         self.uploads: queue.Queue = queue.Queue()
         self.uploader: Optional[threading.Thread] = None
         self.journals = 0
-        threading.Thread(target=self._guard, args=(self._drain,), daemon=True, name="nnsight-export_drain").start()
-        for shard in range(shards):
-            threading.Thread(
-                target=self._guard, args=(self._write, shard), daemon=True, name=f"nnsight-export_write{shard}"
-            ).start()
+        # Set by `close`: `_closing` once it starts (`put_batch` refuses from
+        # then on), `_closed` once the threads are told to stop; the drain and
+        # writers return once their queues are empty.
+        self._closing = False
+        self._closed = False
+        self._drain_thread = threading.Thread(target=self._guard, args=(self._drain,), daemon=True, name="nnsight-export_drain")
+        self._write_threads = [
+            threading.Thread(target=self._guard, args=(self._write, shard), daemon=True, name=f"nnsight-export_write{shard}")
+            for shard in range(shards)
+        ]
+        self._drain_thread.start()
+        for thread in self._write_threads:
+            thread.start()
 
     def _reserve(self, room: int) -> Optional[int]:
         """Where ``room`` bytes fit in the ring now, or ``None`` while they do not."""
@@ -348,6 +356,8 @@ class Store:
         ``parts[i]``, when given, lists the requests whose rows tensor ``i``
         holds, as ``(request, first row, rows)`` (see `settle`).
         """
+        if self._closing:
+            raise RuntimeError("the export store is closed")
         room = self._room(packed, shapes)
         item = packed.element_size()
         size = packed.numel() * item
@@ -371,6 +381,10 @@ class Store:
                 # A failed store would never write the region.
                 if self.error is not None:
                     raise RuntimeError("the export store failed") from self.error
+                # `close` may have begun since the check above; once it has, the
+                # writers may already be gone and nothing would write the region.
+                if self._closing:
+                    raise RuntimeError("the export store is closed")
                 found = [self._reserve(room)]
                 if found[-1] is None:
                     # The writers may be holding the ring's regions under the watermark.
@@ -380,6 +394,8 @@ class Store:
                         self._wait(lambda: found.append(self._reserve(room)) or found[-1] is not None)
                     finally:
                         self.reserve_waiters -= 1
+                    if self._closing:
+                        raise RuntimeError("the export store is closed")
                 start = found[-1]
                 # The ring is reused, and a region is written whole: without this
                 # the bytes after the tensors would be an earlier request's.
@@ -444,8 +460,10 @@ class Store:
         _bind(self.cpus)
         while True:
             with self.changed:
-                while not self.staged:
+                while not self.staged and not self._closed:
                     self.changed.wait()
+                if not self.staged:
+                    return
                 batch = list(self.staged)
                 self.staged.clear()
             # Every transfer waits for its device copy and runs on this stream,
@@ -479,8 +497,11 @@ class Store:
                 while not (
                     queue
                     and queue[0][3]
-                    and (not self.threshold or self.flushing or self.reserve_waiters or self.flush_waiters)
+                    and (not self.threshold or self.flushing or self.reserve_waiters or self.flush_waiters or self._closed)
                 ):
+                    # After a failed stage an uncopied region at the head never becomes copied.
+                    if self._closed and (not queue or self.error is not None):
+                        return
                     self.changed.wait()
                 # Every copied region at the head of this file's queue goes in one
                 # write: in the file they follow each other. In the ring they are
@@ -533,7 +554,11 @@ class Store:
 
     def _upload_loop(self) -> None:
         while True:
-            request, key, held = self.uploads.get()
+            item = self.uploads.get()
+            if item is None:  # `close`
+                self.uploads.task_done()
+                break
+            request, key, held = item
             try:
                 entries = list({id(entry): entry for *_, entry in held}.values())
                 with self.changed:
@@ -577,6 +602,8 @@ class Store:
     def flush(self) -> None:
         """Return once every tensor handed to `put` is in its file."""
         with self.changed:
+            if self._closed:
+                return
             # Below the watermark the writers hold what is copied.
             self.flush_waiters += 1
             self.changed.notify_all()
@@ -598,6 +625,51 @@ class Store:
         # first failure once every sync has returned.
         with ThreadPoolExecutor(len(self.files)) as pool:
             list(pool.map(sync, self.files, self.indices))
+
+    def close(self) -> None:
+        """Write what is held (unless a stage failed), stop the threads, close the files and free the ring.
+
+        Calling it again, or from another thread while it runs, does nothing;
+        `put_batch` raises once it has begun. The threads are stopped and the
+        files and ring released even when the final flush raises.
+        """
+        with self.changed:
+            if self._closing:
+                return
+            self._closing = True
+        errors: list[BaseException] = []
+        try:
+            if self.error is None:
+                self.flush()
+        finally:
+            with self.changed:
+                self._closed = True
+                self.changed.notify_all()
+            for thread in (self._drain_thread, *self._write_threads):
+                thread.join()
+            if self.uploader is not None:
+                self.uploads.put(None)
+                self.uploader.join()
+            with self.changed:
+                self.staged.clear()
+                self.pending.clear()
+                for each in self.queues:
+                    each.clear()
+                self.held.clear()
+            # One bad descriptor must not keep the rest open or the ring pinned.
+            for release in [lambda file=file: os.close(file) for file in self.files] + [index.close for index in self.indices]:
+                try:
+                    release()
+                except BaseException as error:
+                    errors.append(error)
+            self.files, self.indices = [], []
+            try:
+                self.bytes.release()
+            except BaseException as error:
+                errors.append(error)
+            self.arena = None
+        if errors:
+            raise errors[0]
 
 
 _store: Store | None = None

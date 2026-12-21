@@ -23,6 +23,7 @@ from nnsight.nnengine import (
     BatchLayout,
     ContinuationState,
     ModuleHandle,
+    NNEngineExportSink,
     Scalar,
     State,
     StepExecutor,
@@ -36,6 +37,7 @@ from nnsight.nnengine import (
     linearized_mode,
     prefill,
     program,
+    read_export,
     run_program_on_model,
     save,
     serialize_continuation,
@@ -550,12 +552,17 @@ class MaskedDumps:
         export("peak", h.amax(-1), where=self.flag)
 
 
-def test_where_masks_record_only_flagged_rows_and_requests():
+def test_where_masks_record_only_flagged_rows_and_requests(tmp_path):
     model, ir, batch = tiny_model(), trace_program(MaskedDumps()), prompts(5, 2, 7)
     flags = {"req0": True, "req1": False, "req2": True}
     bindings = {req: {"flag": flags[req]} for req in batch}
-    whole = run_program_on_model(model, ir, prompts=batch, bindings=bindings, max_new_tokens=2)
-    chunked = run_program_on_model(model, ir, prompts=batch, bindings=bindings, max_new_tokens=2, chunk_size=2)
+    sink = NNEngineExportSink(str(tmp_path), capacity=16 << 20, staging=16 << 20, shards=2)
+    try:
+        whole = run_program_on_model(model, ir, prompts=batch, bindings=bindings, max_new_tokens=2, export_sink=sink)
+        chunked = run_program_on_model(model, ir, prompts=batch, bindings=bindings, max_new_tokens=2, chunk_size=2, export_sink=sink)
+        sink.flush()
+    finally:
+        sink.close()
     for req, prompt in batch.items():
         h = _capture(model, prompt, 1)
         late = whole[req].saves["late_rows"]
@@ -566,12 +573,15 @@ def test_where_masks_record_only_flagged_rows_and_requests():
         if flags[req]:
             assert torch.allclose(whole[req].saves["flagged_rows"][0], 2 * h, atol=1e-10)
             assert len(whole[req].saves["flagged_rows"]) == len(whole[req].exports["peak"]) == 3
+            assert torch.equal(read_export(whole[req].exports["peak"][0]), h.amax(-1))
         else:
             assert "flagged_rows" not in whole[req].saves and whole[req].exports == {}
         for which in ("saves", "exports"):
             got, ref = getattr(chunked[req], which), getattr(whole[req], which)
             assert got.keys() == ref.keys()
             for name in ref:
+                if which == "exports":
+                    got[name], ref[name] = read_export(got[name]), read_export(ref[name])
                 assert all(torch.allclose(a, b, atol=1e-10) for a, b in zip(got[name], ref[name], strict=True))
 
 

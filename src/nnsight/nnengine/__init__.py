@@ -57,6 +57,7 @@ from .executor import (
     run_program_on_model,
     validate_request_bindings,
 )
+from .export_store import NNEngineExportSink, read_export
 from .ir import BindingSpec, IRNode, PhaseGraph, ProgramIR, SiteRef, StateSpec, ValueKind, compute_ir_hash, decode_ir, encode_ir
 from .policy import ExecutionContract, Factorizability, KVEffect, derive_contract, needs_checkpoint, resolve_cache_salt
 from .sandbox import SandboxReqRecord, SandboxReqStatus, SandboxSuspensionManager
@@ -66,13 +67,13 @@ from .verify import VerificationResult, verify_program
 
 __all__ = [
     "BatchLayout", "BindingSpec", "CheckpointEvictedError", "CheckpointKey", "CheckpointStore", "ChunkedPhasePlan", "CompiledProgram", "ContinuationState", "ExecutionContract",
-    "Factorizability", "IRNode", "KVEffect", "LRUCheckpointStore", "ModelSchema", "ModuleHandle", "MonoidSpec", "OpenStep", "PhaseGraph", "ProgramIR",
+    "Factorizability", "IRNode", "KVEffect", "LRUCheckpointStore", "ModelSchema", "ModuleHandle", "MonoidSpec", "NNEngineExportSink", "OpenStep", "PhaseGraph", "ProgramIR",
     "MixedRun", "RequestOutput", "SandboxProgram", "SandboxReqRecord", "SandboxReqStatus", "SandboxSuspensionManager", "SandboxWorkerClient", "Scalar", "SiteRef", "State",
     "StateSpec", "StepExecutor", "StepResult", "Tensor", "TokenTensor", "TraceFallback", "TraceFallbackError", "ValueKind",
     "VerificationResult", "backward", "backward_root", "compute_ir_hash", "decode", "decode_ir", "decode_program", "derive_contract",
     "deserialize_continuation", "encode_ir", "export", "fork_continuation", "is_linearized_backward", "keep_for_backward",
     "linearized_mode", "lower_chunked_prefill", "needs_checkpoint", "prefix_hash", "prefix_hashes",
-    "prefill", "prefill_program", "program", "resolve_cache_salt", "run_mixed_with_sandbox", "run_module_calls", "run_program_on_model", "save", "serialize_continuation", "step",
+    "prefill", "prefill_program", "program", "read_export", "resolve_cache_salt", "run_mixed_with_sandbox", "run_module_calls", "run_program_on_model", "save", "serialize_continuation", "step",
     "step_program", "stop_if",
     "trace_program", "validate_request_bindings", "verify_program",
 ]

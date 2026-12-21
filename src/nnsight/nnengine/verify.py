@@ -180,6 +180,10 @@ def _dry_node(ex: Any, *, env: Any, node: IRNode, ir: ProgramIR, schema: ModelSc
         value = env.values[node.inputs[0]]
         row = _row(schema, f"{node.attrs['module']}.output")
         return ex._Val(torch.ones(value.data.shape[0], *row, dtype=ex._DTYPES[schema.activation_dtype]), value.kind)
+    if node.op == "export":
+        # The handler writes to a sink; the dry run checks only the `where` mask.
+        ex._where(env, node, env.values[node.inputs[0]])
+        return None
     if node.op not in ex._SITE_OPS:
         out = ex._HANDLERS[node.op](env, node)
         if node.op == "stop_if" and tuple(env.stops[-1].shape) != (env.size,):

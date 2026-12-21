@@ -34,6 +34,7 @@ import torch
 from .chunk_lower import ChunkedPhasePlan, MonoidSpec, finalize_stats, identity_stats, lower_chunked_prefill, merge_stats, partial_stats
 from .continuation import ContinuationState
 from .dsl import ModelSchema
+from .export_store import NNEngineExportSink
 from .ir import BindingSpec, IRNode, PhaseGraph, ProgramIR, ValueKind
 from .ops import BROADCAST, POINTWISE_UNARY, base_name, mixes_token_axis, resolve, safe_getitem
 from .verify import site_of
@@ -117,8 +118,10 @@ class _Env:
         plan: ChunkedPhasePlan | None,
         module_caller: Callable[[torch.nn.Module, torch.Tensor], Any] | None = None,
         adapter: Any | None = None,
+        export_sink: NNEngineExportSink | None = None,
     ) -> None:
         self.layout = layout
+        self.export_sink = export_sink
         self.model = model
         self.plan = plan
         self.device = device
@@ -153,7 +156,8 @@ class _Env:
         self.cuts: list[torch.Tensor] = []
         self.cut_acc: list[dict[str, torch.Tensor]] = []
         self.saves: dict[str, _Val] = {}
-        self.exports: dict[str, _Val] = {}
+        # name -> (kind, per-request record or None, per-request keep): written to the sink at the export node.
+        self.exports: dict[str, tuple[ValueKind, list[Any], list[bool]]] = {}
         self.kept: dict[str, _Val] = {}
         self.roots: list[torch.Tensor] = []
         self.coalesce = False  # call_module yields a _ModuleCall instead of calling (OpenStep.visit sets it)
@@ -534,6 +538,79 @@ def _record(table: Callable[[_Env], dict], *, detach: bool) -> Callable[[_Env, I
     return run
 
 
+def _spans_in_order(env: _Env, tensor: torch.Tensor) -> bool:
+    """Whether the requests' token spans tile ``tensor``'s rows from 0 in request order (a host check, O(G))."""
+    cursor = 0
+    for lo, hi in env.layout.spans:
+        if lo != cursor:
+            return False
+        cursor = hi
+    return cursor == tensor.shape[0]
+
+
+def _export_tensor(
+    env: _Env, tensor: Any, kind: ValueKind, mask: torch.Tensor | None, eligible: list[bool], name: str
+) -> tuple[list[Any], list[bool]]:
+    """Write each eligible request's piece of ``tensor`` in one ``put_batch``; per request its record (or ``None``) and whether it has one."""
+    sink = env.export_sink
+    if mask is None and all(eligible) and kind is not CONST and (kind is not TOKENS or _spans_in_order(env, tensor)):
+        # The value is already laid out request after request: no gather, no device sync.
+        if kind is TOKENS:
+            shapes = [[hi - lo, *tensor.shape[1:]] for lo, hi in env.layout.spans]
+        else:
+            shapes = [list(tensor.shape[1:]) for _ in range(env.size)]
+        return sink.put_batch(tensor.detach(), shapes, name=name), [True] * env.size
+    keep = [False] * env.size
+    pieces: list[torch.Tensor] = []
+    if kind is TOKENS:
+        for g, (lo, hi) in enumerate(env.layout.spans):
+            if not eligible[g]:
+                continue
+            piece = tensor[lo:hi] if mask is None else tensor[lo:hi][mask[lo:hi]]
+            if piece.shape[0]:
+                keep[g] = True
+                pieces.append(piece)
+        packed = torch.cat(pieces, dim=0) if pieces else None
+    else:
+        if kind is CONST:
+            tensor = torch.as_tensor(tensor, device=env.device)
+        flags = None if mask is None else mask.tolist()
+        for g in range(env.size):
+            if eligible[g] and (flags is None or flags[g]):
+                keep[g] = True
+                pieces.append(tensor if kind is CONST else tensor[g])
+        packed = torch.stack(pieces, dim=0) if pieces else None
+    if packed is None:
+        return [None] * env.size, keep
+    written = iter(sink.put_batch(packed.detach(), [list(piece.shape) for piece in pieces], name=name))
+    return [next(written) if k else None for k in keep], keep
+
+
+def _export(env: _Env, node: IRNode) -> None:
+    """Write the value to the export sink now; ``env.exports`` keeps only the records the sink returns."""
+    if env.export_sink is None:
+        raise RuntimeError("export() requires an export_dir on the engine (use save() for in-memory tensor returns)")
+    value = env.values[node.inputs[0]]
+    mask = _where(env, node, value)
+    eligible = [True] * env.size if env.active_rows is None else list(env.active_rows)
+    if not env.layout.is_decode and value.kind is not TOKENS:
+        # A per-request value is kept from the prompt's last chunk only (`_collect_exports`).
+        eligible = [e and f for e, f in zip(eligible, env.final_rows)]
+    name = node.attrs["name"]
+    if isinstance(value.data, tuple) and not value.data:
+        handles, keep = [() if e else None for e in eligible], list(eligible)
+    elif isinstance(value.data, tuple):
+        leaves = [_export_tensor(env, leaf, value.kind, mask, eligible, name) for leaf in value.data]
+        # Every leaf of a request has the same rows, so its keep flags agree across leaves.
+        keep = leaves[0][1]
+        # A rank other than 0 gets ``None`` for every leaf (`NNEngineExportSink.put_batch`), and so ``None`` for the tuple.
+        handles = [tuple(h[g] for h, _ in leaves) if keep[g] and leaves[0][0][g] is not None else None for g in range(env.size)]
+    else:
+        data = value.data if isinstance(value.data, torch.Tensor) else torch.as_tensor(value.data, device=env.device)
+        handles, keep = _export_tensor(env, data, value.kind, mask, eligible, name)
+    env.exports[name] = (value.kind, handles, keep)
+
+
 def _getitem_tuple(env: _Env, node: IRNode) -> _Val:
     value = env.values[node.inputs[0]]
     return _Val(value.data[node.attrs["index"]], value.kind)
@@ -554,7 +631,7 @@ _HANDLERS: dict[str, Callable[[_Env, IRNode], _Val | None]] = {
     "read_state": lambda env, node: _Val(env.states[node.attrs["name"]], REQUESTS),
     "write_state": _write_state,
     "save": _record(lambda env: env.saves, detach=True),
-    "export": _record(lambda env: env.exports, detach=True),
+    "export": _export,
     "keep_for_backward": _record(lambda env: env.kept, detach=False),
     "backward_root": lambda env, node: env.roots.append(env.values[node.inputs[0]].data),
     "stop_if": lambda env, node: env.stops.append(env.values[node.inputs[0]].data),
@@ -593,7 +670,8 @@ def _site(env: _Env, node: IRNode) -> Generator[tuple, Any, _Val | None]:
     return None
 
 
-_SIDE_EFFECT_OPS = _SITE_OPS | {"write_state", "keep_for_backward", "backward_root"}
+# ``export`` is one too: written at its tap, so the GPU rows it reads are freed there instead of at the end of the step.
+_SIDE_EFFECT_OPS = _SITE_OPS | {"write_state", "keep_for_backward", "backward_root", "export"}
 
 
 class _CallModuleWave(msgspec.Struct, frozen=True):
@@ -1178,9 +1256,11 @@ class StepExecutor:
         chunk_plan: ChunkedPhasePlan | None = None,
         module_caller: Callable[[torch.nn.Module, torch.Tensor], Any] | None = None,
         adapter: Any | None = None,
+        export_sink: NNEngineExportSink | None = None,
     ) -> None:
         self.model = model
         self.ir = ir
+        self.export_sink = export_sink
         self.plan = chunk_plan if chunk_plan is not None else lower_chunked_prefill(ir)
         self.module_caller = module_caller
         self.adapter = adapter
@@ -1208,7 +1288,12 @@ class StepExecutor:
         kv: dict,
         snapshots: dict[str, tuple[int, ...]] | None = None,
     ) -> StepResult:
-        """Run one forward (and the backward, if the phase marks a root) for every request in ``layout`` (``snapshots``: see `begin`)."""
+        """Run one forward (and the backward, if the phase marks a root) for every request in ``layout`` (``snapshots``: see `begin`).
+
+        Each call is one engine step, so it starts a new step on the export sink (`NNEngineExportSink.begin_step`).
+        """
+        if self.export_sink is not None:
+            self.export_sink.begin_step()
         env, graph = self._open(layout=layout, bindings=bindings, device=input_ids.device)
         self._cuts(env, snapshots or {})
         grad = self.ir.backward is not None and any(node.op == "backward_root" for node in graph.nodes)
@@ -1239,6 +1324,10 @@ class StepExecutor:
         (``StepResult.snapshots``); a length outside this step's rows is
         skipped. A program with a backward phase is refused unless
         ``allow_backward=True`` is passed by an engine driving autograd itself.
+
+        This does not call ``export_sink.begin_step()``: one forward batch may
+        open a step on several programs' executors, and the engine calls it
+        once per forward batch on every rank, so the ranks' write turns agree.
         """
         if self.ir.backward is not None and not allow_backward:
             raise ValueError(f"{self.ir.name} has a backward phase, which needs StepExecutor.step")
@@ -1314,6 +1403,7 @@ class StepExecutor:
             plan=None if layout.is_decode else self.plan,
             module_caller=self.module_caller,
             adapter=self.adapter,
+            export_sink=self.export_sink,
         )
         if layout.is_decode:
             graph = _window(env, graph)
@@ -1348,7 +1438,7 @@ class StepExecutor:
         snapshots = self._snapshots(env)
         self._commit(env)
         saves = self._collect(env, "save", env.saves, self.saves)
-        exports = self._collect(env, "export", env.exports, self.exports)
+        exports = self._collect_exports(env)
         # A prefill chunk that does not end the prompt, or a request outside the decode window, does not stop.
         stopped = frozenset(
             req for g, req in enumerate(layout.req_ids) if env.final_rows[g] and any(bool(cond[g]) for cond in env.stops)
@@ -1481,6 +1571,43 @@ class StepExecutor:
                         done[req].setdefault(name, []).append(pieces[-1][1])
         return step_out
 
+    def _collect_exports(self, env: _Env) -> dict[str, dict[str, Any]]:
+        """As `_collect` for the export records the sink returned; a prompt's per-token chunks join as one ``{"chunks": ...}`` handle."""
+        step_out: dict[str, dict[str, Any]] = {}
+        for g, req in enumerate(env.layout.req_ids):
+            self.exports.setdefault(req, {})
+            if env.active_rows is not None and not env.active_rows[g]:
+                step_out[req] = {}
+                continue
+            step_out[req] = {name: handles[g] for name, (_, handles, keep) in env.exports.items() if keep[g]}
+            if env.layout.is_decode:
+                for name, handle in step_out[req].items():
+                    self.exports[req].setdefault(name, []).append(handle)
+                continue
+            pending = self._pending["export"].setdefault(req, {})
+            for name, (kind, handles, keep) in env.exports.items():
+                pending.setdefault(name, []).append((kind, handles[g], keep[g]))
+            if not env.final_rows[g]:
+                continue
+            for name, pieces in self._pending["export"].pop(req).items():
+                if pieces[-1][0] is TOKENS:
+                    kept = [handle for _, handle, keep in pieces if keep]
+                    if kept:
+                        self.exports[req].setdefault(name, []).append(kept[0] if len(kept) == 1 else _chunked(kept))
+                elif pieces[-1][2]:
+                    self.exports[req].setdefault(name, []).append(pieces[-1][1])
+        return step_out
+
+
+def _chunked(kept: list[Any]) -> Any:
+    """One handle for a prompt's per-token records from several prefill chunks (``None`` on a rank that holds no records)."""
+    if kept[0] is None:
+        return None
+    if isinstance(kept[0], tuple):
+        return tuple(_chunked([handle[leaf] for handle in kept]) for leaf in range(len(kept[0])))
+    shape = [sum(handle["shape"][0] for handle in kept), *kept[0]["shape"][1:]]
+    return {"chunks": kept, "shape": shape, "dtype": kept[0]["dtype"]}
+
 
 def _check_dims(spec: BindingSpec, *, want: tuple, got: tuple, sizes: dict[str, int]) -> None:
     if len(want) != len(got):
@@ -1557,13 +1684,15 @@ def run_program_on_model(
     bindings: dict[str, dict[str, Any]] | None = None,
     chunk_size: int | None = None,
     max_new_tokens: int = 0,
+    export_sink: NNEngineExportSink | None = None,
 ) -> dict[str, RequestOutput]:
     """Prefill every prompt as one batch (in chunks of ``chunk_size`` when the program allows), then decode greedily.
 
     A HOLISTIC prefill ignores ``chunk_size`` and runs each prompt whole. A
     request a ``stop_if`` stopped keeps that step's token and decodes no further.
+    ``export_sink`` receives what ``export`` nodes write; each step begins a sink step.
     """
-    executor = StepExecutor(model, ir)
+    executor = StepExecutor(model, ir, export_sink=export_sink)
     chunk_size = chunk_size if executor.plan is not None else None
     device = next(model.parameters()).device
     req_ids = list(prompts)
